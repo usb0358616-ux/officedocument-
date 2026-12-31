@@ -1,0 +1,2240 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import express from 'express';
+import multer from 'multer';
+import * as XLSX from 'xlsx';
+import QRCode from 'qrcode';
+import {
+  getDb,
+  newId,
+  nowIso,
+  DEVICE_NAME,
+  DATA_DIR,
+  DB_PATH,
+  RAW_VAULT_DIR,
+  BACKUPS_DIR,
+  TEMP_UPLOADS_DIR,
+  writeAuditLog,
+  parseJsonSafe,
+  appendUniqueId,
+} from './db.ts';
+import {
+  hashPassword,
+  verifyPassword,
+  createToken,
+  needsInitialSetup,
+  verifyEnvAdminPasscode,
+  requireAuth,
+  requireRole,
+  type AuthedRequest,
+  type AuthUser,
+  type UserRole,
+} from './auth.ts';
+import {
+  normalizeArabic,
+  normalizeEnglish,
+  normalizePassport,
+  normalizeReference,
+  passportsAreLookalike,
+  englishNameSearchKey,
+  parseAndValidateDate,
+  parseMrzFromText,
+  extractStructuredHighlights,
+} from './textEngine.ts';
+import {
+  getWatchFolderStatus,
+  pauseWatchFolder,
+  resumeWatchFolder,
+  retryFailedWatchItems,
+  scanWatchFolderNow,
+  updateWatchFolderConfig,
+} from './watchFolder.ts';
+import {
+  saveToRawVault,
+  processRawItem,
+  resolveVaultFile,
+  checkTesseractCli,
+  applyClientOcrResult,
+  type ReviewDraft,
+  type ReviewRow,
+} from './processor.ts';
+import {createFullBackup, resolveBackupFile, restoreFromBackupZip, verifyBackupZip} from './backup.ts';
+import {exportSyncBundle, exportFullSyncZip, importSyncBundle, importFullSyncZip, type SyncBundle} from './sync.ts';
+
+function safeUnlink(filePath?: string): void {
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch {
+    // ignore cleanup error
+  }
+}
+
+const diskStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    fs.mkdirSync(TEMP_UPLOADS_DIR, {recursive: true});
+    cb(null, TEMP_UPLOADS_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12);
+    cb(null, `up_${Date.now()}_${newId().slice(0, 8)}${ext}`);
+  },
+});
+
+const uploadRawDisk = multer({
+  storage: diskStorage,
+  limits: {fileSize: 100 * 1024 * 1024}, // 100MB max per raw file
+});
+
+const uploadArchiveDisk = multer({
+  storage: diskStorage,
+  limits: {fileSize: 2 * 1024 * 1024 * 1024}, // up to 2GB for full backup/sync ZIPs on disk
+});
+
+function checkLocalTesseractJsAssets(): {core_ready: boolean; langs: string[]} {
+  const pubDir = path.resolve(process.cwd(), 'public');
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const checkDir = fs.existsSync(path.join(pubDir, 'tesseract')) ? pubDir : distDir;
+  const coreReady = fs.existsSync(path.join(checkDir, 'tesseract', 'worker.min.js'));
+  const tessdataDir = path.join(checkDir, 'tessdata');
+  const langs: string[] = [];
+  if (fs.existsSync(tessdataDir)) {
+    for (const f of fs.readdirSync(tessdataDir)) {
+      const m = f.match(/^([a-z]{3})\.traineddata(\.gz)?$/i);
+      if (m && !langs.includes(m[1].toLowerCase())) {
+        langs.push(m[1].toLowerCase());
+      }
+    }
+  }
+  return {core_ready: coreReady, langs};
+}
+
+function isTlsEnabled(): boolean {
+  const c = (process.env.TLS_CERT_PATH || '').trim();
+  const k = (process.env.TLS_KEY_PATH || '').trim();
+  return Boolean(c && k && fs.existsSync(c) && fs.existsSync(k));
+}
+
+export const apiRouter = express.Router();
+
+// ---------- Helper Functions ----------
+
+function getLocalLanUrls(port: number): string[] {
+  const proto = isTlsEnabled() ? 'https' : 'http';
+  const urls: string[] = [];
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const name of Object.keys(ifaces)) {
+      for (const net of ifaces[name] || []) {
+        if (net.family === 'IPv4' && !net.internal) {
+          urls.push(`${proto}://${net.address}:${port}`);
+        }
+      }
+    }
+  } catch {
+    // Some Android/Termux builds restrict os.networkInterfaces() without root
+  }
+  if (urls.length === 0) {
+    urls.push(`${proto}://127.0.0.1:${port}`);
+  }
+  return urls;
+}
+
+function getDeviceNameFromReq(req: AuthedRequest): string {
+  const header = req.headers['x-device-name'];
+  if (typeof header === 'string' && header.trim()) {
+    try {
+      return decodeURIComponent(header.trim()).slice(0, 64);
+    } catch {
+      return header.trim().slice(0, 64);
+    }
+  }
+  return DEVICE_NAME;
+}
+
+function handleExpectedVersion(
+  req: AuthedRequest,
+  table: 'persons' | 'events' | 'entities' | 'attachments',
+  existing: Record<string, unknown>,
+  incomingPayload: Record<string, unknown>
+): string | null {
+  const expectedVer = Number(req.body?.expected_version);
+  const currentVer = Number(existing.version || 1);
+  if (Number.isFinite(expectedVer) && expectedVer > 0 && expectedVer !== currentVer) {
+    const db = getDb();
+    const cid = newId();
+    const ts = nowIso();
+    const incomingDevice = getDeviceNameFromReq(req);
+    db.prepare(`
+      INSERT INTO sync_conflicts (
+        id, table_name, record_id, server_record_json, incoming_record_json,
+        server_device, incoming_device, server_updated_at, incoming_updated_at,
+        status, created_at, updated_at, device_name, version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, 1)
+    `).run(
+      cid,
+      table,
+      String(existing.id),
+      JSON.stringify(existing),
+      JSON.stringify({...existing, ...incomingPayload, device_name: incomingDevice, updated_at: ts}),
+      String(existing.device_name || DEVICE_NAME),
+      incomingDevice,
+      String(existing.updated_at || ts),
+      ts,
+      ts,
+      ts,
+      DEVICE_NAME
+    );
+    return cid;
+  }
+  return null;
+}
+
+// ---------- Health & Public Auth Status ----------
+
+apiRouter.get('/health', async (_req, res) => {
+  const tess = await checkTesseractCli();
+  res.json({
+    ok: true,
+    device_name: DEVICE_NAME,
+    needs_setup: needsInitialSetup(),
+    tesseract_cli: tess,
+    time: nowIso(),
+  });
+});
+
+apiRouter.get('/auth/status', (_req, res) => {
+  const hasEnvPass = Boolean((process.env.ADMIN_PASSCODE || '').trim());
+  res.json({
+    needs_setup: needsInitialSetup(),
+    has_env_override: hasEnvPass,
+    device_name: DEVICE_NAME,
+  });
+});
+
+// One-time first-run admin bootstrap (locks automatically once any user exists or ADMIN_PASSCODE is set)
+apiRouter.post('/auth/bootstrap', (req, res) => {
+  if (!needsInitialSetup()) {
+    res.status(409).json({error: 'تمت تهيئة حساب المدير مسبقاً'});
+    return;
+  }
+  const username = String(req.body?.username || 'admin').trim().toLowerCase();
+  const fullName = String(req.body?.full_name || 'مدير النظام').trim();
+  const password = String(req.body?.password || '');
+  if (!username || username.length < 3) {
+    res.status(400).json({error: 'اسم المستخدم يجب أن يكون 3 أحرف على الأقل'});
+    return;
+  }
+  if (password.length < 6) {
+    res.status(400).json({error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل'});
+    return;
+  }
+
+  const db = getDb();
+  const id = newId();
+  const ts = nowIso();
+  const hash = hashPassword(password);
+  db.prepare(`
+    INSERT INTO users (id, username, full_name, password_hash, role, is_active, created_at, updated_at, device_name, version)
+    VALUES (?, ?, ?, ?, 'admin', 1, ?, ?, ?, 1)
+  `).run(id, username, fullName, hash, ts, ts, getDeviceNameFromReq(req));
+
+  const user: AuthUser = {id, username, full_name: fullName, role: 'admin', is_active: 1};
+  const token = createToken(user);
+  writeAuditLog(id, username, 'setup', 'users', id, 'تهيئة حساب المدير الأول للنظام', {}, getDeviceNameFromReq(req));
+  res.status(201).json({token, user});
+});
+
+apiRouter.post('/auth/login', (req, res) => {
+  const username = String(req.body?.username || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  if (!username || !password) {
+    res.status(400).json({error: 'يرجى إدخال اسم المستخدم وكلمة المرور'});
+    return;
+  }
+
+  // Env ADMIN_PASSCODE override for admin account
+  if (username === 'admin') {
+    const envUser = verifyEnvAdminPasscode(password);
+    if (envUser) {
+      const token = createToken(envUser);
+      writeAuditLog(envUser.id, envUser.username, 'login', 'users', envUser.id, 'تسجيل دخول المدير', {}, getDeviceNameFromReq(req));
+      res.json({token, user: envUser});
+      return;
+    }
+  }
+
+  const db = getDb();
+  const row = db
+    .prepare('SELECT id, username, full_name, password_hash, role, is_active FROM users WHERE LOWER(username) = ?')
+    .get(username) as (AuthUser & {password_hash: string}) | undefined;
+
+  if (!row || !row.is_active || !verifyPassword(password, row.password_hash)) {
+    res.status(401).json({error: 'اسم المستخدم أو كلمة المرور غير صحيحة'});
+    return;
+  }
+
+  const user: AuthUser = {id: row.id, username: row.username, full_name: row.full_name, role: row.role, is_active: row.is_active};
+  const token = createToken(user);
+  writeAuditLog(user.id, user.username, 'login', 'users', user.id, 'تسجيل دخول إلى النظام', {}, getDeviceNameFromReq(req));
+  res.json({token, user});
+});
+
+apiRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  res.json({user: req.user, device_name: DEVICE_NAME});
+});
+
+// ---------- All routes below require authentication ----------
+apiRouter.use(requireAuth);
+
+// ---------- System Info & Stats ----------
+
+apiRouter.get('/stats', async (_req, res) => {
+  const db = getDb();
+  const personsCount = (db.prepare('SELECT COUNT(*) as c FROM persons').get() as {c: number}).c;
+  const eventsCount = (db.prepare('SELECT COUNT(*) as c FROM events').get() as {c: number}).c;
+  const entitiesCount = (db.prepare('SELECT COUNT(*) as c FROM entities').get() as {c: number}).c;
+  const attachmentsCount = (db.prepare('SELECT COUNT(*) as c FROM attachments').get() as {c: number}).c;
+  const rawTotal = (db.prepare('SELECT COUNT(*) as c FROM raw_items').get() as {c: number}).c;
+  const rawPending = (db.prepare("SELECT COUNT(*) as c FROM raw_items WHERE status IN ('new', 'processing', 'needs_review')").get() as {c: number}).c;
+  const rawProcessed = (db.prepare("SELECT COUNT(*) as c FROM raw_items WHERE status = 'processed'").get() as {c: number}).c;
+  const pendingConflicts = (db.prepare("SELECT COUNT(*) as c FROM sync_conflicts WHERE status = 'pending'").get() as {c: number}).c;
+  const lastBackup = db.prepare('SELECT filename, created_at, file_size, backup_type FROM backups ORDER BY created_at DESC LIMIT 1').get() || null;
+  const recentRaw = db
+    .prepare('SELECT id, original_filename, status, received_at, sender_entity_name, file_extension, duplicate_of_id FROM raw_items ORDER BY received_at DESC LIMIT 6')
+    .all();
+  const recentEvents = db
+    .prepare(`
+      SELECT e.id, e.event_type, e.event_date, e.reference_number, e.status,
+             p.full_name_ar, p.full_name_en, p.id as person_id, en.name as entity_name
+      FROM events e
+      LEFT JOIN persons p ON p.id = e.person_id
+      LEFT JOIN entities en ON en.id = e.entity_id
+      ORDER BY e.event_date DESC, e.created_at DESC
+      LIMIT 6
+    `)
+    .all();
+  const tess = await checkTesseractCli();
+
+  res.json({
+    counts: {
+      persons: personsCount,
+      events: eventsCount,
+      entities: entitiesCount,
+      attachments: attachmentsCount,
+      raw_total: rawTotal,
+      raw_pending: rawPending,
+      raw_processed: rawProcessed,
+      pending_conflicts: pendingConflicts,
+    },
+    last_backup: lastBackup,
+    recent_raw: recentRaw,
+    recent_events: recentEvents,
+    tesseract_cli: tess,
+    device_name: DEVICE_NAME,
+    paths: {data_dir: DATA_DIR, db_path: DB_PATH, raw_vault_dir: RAW_VAULT_DIR, backups_dir: BACKUPS_DIR},
+  });
+});
+
+apiRouter.get('/system/network', async (req, res) => {
+  const port = Number(process.env.PORT || 3000);
+  const lanUrls = getLocalLanUrls(port);
+  const reqOrigin = `${req.protocol}://${req.get('host')}`;
+  const preferredUrl = lanUrls[0] || reqOrigin;
+  let qrDataUrl = '';
+  try {
+    qrDataUrl = await QRCode.toDataURL(preferredUrl, {width: 240, margin: 2, color: {dark: '#16243E', light: '#FFFFFF'}});
+  } catch {
+    qrDataUrl = '';
+  }
+  const tess = await checkTesseractCli();
+  res.json({
+    port,
+    https_enabled: isTlsEnabled(),
+    lan_urls: lanUrls,
+    current_origin: reqOrigin,
+    preferred_url: preferredUrl,
+    qr_data_url: qrDataUrl,
+    device_name: DEVICE_NAME,
+    data_dir: DATA_DIR,
+    db_path: DB_PATH,
+    raw_vault_dir: RAW_VAULT_DIR,
+    backups_dir: BACKUPS_DIR,
+    tesseract_cli: tess,
+    local_tesseract_js: checkLocalTesseractJsAssets(),
+    backup_interval_hours: Number(process.env.BACKUP_INTERVAL_HOURS ?? 24),
+  });
+});
+
+// ---------- Smart Search ----------
+
+apiRouter.get('/search', (req, res) => {
+  const q = String(req.query.q || '').trim();
+  const nationalityFilter = normalizeArabic(String(req.query.nationality || ''));
+  const entityFilter = String(req.query.entity_id || '').trim();
+  const dateFrom = String(req.query.date_from || '').trim();
+  const dateTo = String(req.query.date_to || '').trim();
+  const refFilter = normalizeReference(String(req.query.reference || ''));
+
+  const db = getDb();
+  const allPersons = db.prepare('SELECT * FROM persons ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>;
+  const allEvents = db
+    .prepare(`
+      SELECT e.*, en.name as entity_name, p.full_name_ar, p.full_name_en, p.passport_number
+      FROM events e
+      LEFT JOIN entities en ON en.id = e.entity_id
+      LEFT JOIN persons p ON p.id = e.person_id
+      ORDER BY e.event_date DESC
+    `)
+    .all() as Array<Record<string, unknown>>;
+
+  const normQAr = normalizeArabic(q);
+  const normQEnKey = englishNameSearchKey(q);
+  const normQPass = normalizePassport(q);
+  const normQRef = normalizeReference(q);
+
+  const matchedPersons: Array<{person: Record<string, unknown>; match_type: string; match_warning: string | null; score: number}> = [];
+  const matchedEvents: Array<Record<string, unknown>> = [];
+
+  for (const p of allPersons) {
+    if (nationalityFilter && !normalizeArabic(String(p.nationality || '')).includes(nationalityFilter)) continue;
+
+    const pEvents = allEvents.filter((e) => e.person_id === p.id);
+    if (entityFilter && !pEvents.some((e) => e.entity_id === entityFilter)) continue;
+    if (dateFrom && !pEvents.some((e) => String(e.event_date || '') >= dateFrom)) continue;
+    if (dateTo && !pEvents.some((e) => String(e.event_date || '') <= dateTo)) continue;
+    if (refFilter && !pEvents.some((e) => String(e.normalized_reference || '').includes(refFilter))) continue;
+
+    if (!q) {
+      matchedPersons.push({person: {...p, events_count: pEvents.length}, match_type: 'all', match_warning: null, score: 50});
+      continue;
+    }
+
+    let matchType = '';
+    let matchWarning: string | null = null;
+    let score = 0;
+
+    const pNormPass = String(p.normalized_passport || '');
+    const pNormAr = String(p.normalized_name_ar || '');
+    const pFullEn = String(p.full_name_en || '');
+    const pNormNat = normalizeArabic(String(p.nationality || ''));
+    const pEnKey = englishNameSearchKey(pFullEn);
+
+    if (normQPass && pNormPass && pNormPass === normQPass) {
+      matchType = 'passport_exact';
+      score = 100;
+    } else if (normQPass && pNormPass && pNormPass.includes(normQPass) && normQPass.length >= 3) {
+      matchType = 'passport_partial';
+      score = 92;
+    } else if (normQPass && pNormPass && passportsAreLookalike(normQPass, pNormPass)) {
+      matchType = 'passport_lookalike';
+      matchWarning = `تطابق قريب مع تنبيه تشابه الحرف/الرقم (O/0 أو I/1): جواز مسجل «${p.passport_number}»`;
+      score = 86;
+    } else if (normQAr && pNormAr && pNormAr.includes(normQAr)) {
+      matchType = 'name_ar';
+      score = 95;
+    } else if (normQEnKey && pEnKey && (pEnKey === normQEnKey || pEnKey.includes(normQEnKey))) {
+      const rawEn = normalizeEnglish(q);
+      const exactEn = normalizeEnglish(pFullEn).includes(rawEn);
+      matchType = exactEn ? 'name_en_exact' : 'name_en_variant';
+      if (!exactEn) {
+        matchWarning = `نتيجة محتملة لاختلاف كتابة الاسم الإنجليزي («${pFullEn}») — لا تُدمج السجلات تلقائياً`;
+      }
+      score = exactEn ? 94 : 80;
+    } else if (normQAr && pNormNat && pNormNat.includes(normQAr)) {
+      matchType = 'nationality';
+      score = 72;
+    } else if (
+      pEvents.some(
+        (e) =>
+          (normQRef && String(e.normalized_reference || '').includes(normQRef)) ||
+          (normQAr && normalizeArabic(String(e.entity_name || '')).includes(normQAr)) ||
+          (normQAr && String(e.event_date || '').includes(q)) ||
+          (normQAr && normalizeArabic(String(e.trip_name || '')).includes(normQAr))
+      )
+    ) {
+      matchType = 'event_link';
+      score = 78;
+    }
+
+    if (matchType) {
+      matchedPersons.push({
+        person: {...p, events_count: pEvents.length},
+        match_type: matchType,
+        match_warning: matchWarning,
+        score,
+      });
+    }
+  }
+
+  for (const e of allEvents) {
+    if (entityFilter && e.entity_id !== entityFilter) continue;
+    if (dateFrom && String(e.event_date || '') < dateFrom) continue;
+    if (dateTo && String(e.event_date || '') > dateTo) continue;
+    if (refFilter && !String(e.normalized_reference || '').includes(refFilter)) continue;
+
+    if (q) {
+      const hitRef = normQRef && String(e.normalized_reference || '').includes(normQRef);
+      const hitEntity = normQAr && normalizeArabic(String(e.entity_name || '')).includes(normQAr);
+      const hitType = normQAr && normalizeArabic(String(e.event_type || '')).includes(normQAr);
+      const hitDesc = normQAr && normalizeArabic(String(e.description || '')).includes(normQAr);
+      const hitTrip = normQAr && normalizeArabic(String(e.trip_name || '')).includes(normQAr);
+      const hitDate = String(e.event_date || '').includes(q);
+      if (!hitRef && !hitEntity && !hitType && !hitDesc && !hitTrip && !hitDate) continue;
+    }
+    matchedEvents.push(e);
+  }
+
+  matchedPersons.sort((a, b) => b.score - a.score);
+  res.json({persons: matchedPersons, events: matchedEvents.slice(0, 100)});
+});
+
+// ---------- Persons CRUD & Full Dossier ----------
+
+apiRouter.get('/persons', (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(`
+      SELECT p.*, (SELECT COUNT(*) FROM events e WHERE e.person_id = p.id) as events_count,
+             (SELECT MAX(e.event_date) FROM events e WHERE e.person_id = p.id) as last_event_date
+      FROM persons p
+      ORDER BY p.updated_at DESC
+    `)
+    .all();
+  res.json({persons: rows});
+});
+
+apiRouter.get('/persons/:id', (req, res) => {
+  const db = getDb();
+  const person = db.prepare('SELECT * FROM persons WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!person) {
+    res.status(404).json({error: 'ملف الشخص غير موجود'});
+    return;
+  }
+  const events = db
+    .prepare(`
+      SELECT e.*, en.name as entity_name
+      FROM events e
+      LEFT JOIN entities en ON en.id = e.entity_id
+      WHERE e.person_id = ?
+      ORDER BY e.event_date DESC, e.created_at DESC
+    `)
+    .all(req.params.id) as Array<Record<string, unknown>>;
+
+  const eventIds = events.map((e) => String(e.id));
+  const attachments = db
+    .prepare(`
+      SELECT a.*, r.original_filename, r.file_extension, r.mime_type, r.received_at
+      FROM attachments a
+      LEFT JOIN raw_items r ON r.id = a.raw_item_id
+      WHERE a.person_id = ? OR (${eventIds.length ? `a.event_id IN (${eventIds.map(() => '?').join(',')})` : '0'})
+      ORDER BY a.created_at DESC
+    `)
+    .all(req.params.id, ...eventIds);
+
+  const sourceIds = new Set<string>(parseJsonSafe<string[]>(String(person.raw_source_ids_json || '[]'), []));
+  for (const ev of events) {
+    for (const rid of parseJsonSafe<string[]>(String(ev.raw_source_ids_json || '[]'), [])) {
+      sourceIds.add(rid);
+    }
+  }
+  const idsArr = Array.from(sourceIds);
+  const rawSources = idsArr.length
+    ? db
+        .prepare(`SELECT id, original_filename, relative_path, file_extension, file_size, received_at, sender_name, sender_entity_name, status, sha256_hash FROM raw_items WHERE id IN (${idsArr.map(() => '?').join(',')}) ORDER BY received_at DESC`)
+        .all(...idsArr)
+    : [];
+
+  res.json({person, events, attachments, raw_sources: rawSources});
+});
+
+apiRouter.post('/persons', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const fullNameAr = String(req.body?.full_name_ar || '').trim();
+  const fullNameEn = String(req.body?.full_name_en || '').trim();
+  const passport = String(req.body?.passport_number || '').trim();
+  const nationality = String(req.body?.nationality || '').trim();
+  const dobRaw = String(req.body?.date_of_birth || '').trim();
+  const expiryRaw = String(req.body?.passport_expiry || '').trim();
+  const gender = String(req.body?.gender || '').trim();
+  const notes = String(req.body?.notes || '').trim();
+  const forceDuplicate = Boolean(req.body?.allow_duplicate_passport);
+
+  if (!fullNameAr && !fullNameEn) {
+    res.status(400).json({error: 'يجب إدخال الاسم العربي أو الاسم الإنجليزي على الأقل'});
+    return;
+  }
+
+  const db = getDb();
+  const normPass = normalizePassport(passport);
+  if (normPass && !forceDuplicate) {
+    const dup = db
+      .prepare('SELECT id, full_name_ar, full_name_en, passport_number FROM persons WHERE normalized_passport = ? LIMIT 1')
+      .get(normPass) as {id: string; full_name_ar: string; full_name_en: string; passport_number: string} | undefined;
+    if (dup) {
+      res.status(409).json({
+        error: `رقم الجواز مكرر وموجود مسبقاً للملف: ${dup.full_name_ar || dup.full_name_en} (${dup.passport_number})`,
+        duplicate_person: dup,
+      });
+      return;
+    }
+    const allWithPass = db.prepare("SELECT id, full_name_ar, full_name_en, passport_number, normalized_passport FROM persons WHERE normalized_passport != ''").all() as Array<{id: string; full_name_ar: string; full_name_en: string; passport_number: string; normalized_passport: string}>;
+    const near = allWithPass.find((p) => passportsAreLookalike(normPass, p.normalized_passport));
+    if (near) {
+      res.status(409).json({
+        error: `تنبيه تشابه رقم جواز (O/0 أو I/1) مع الملف: ${near.full_name_ar || near.full_name_en} (${near.passport_number})`,
+        duplicate_person: near,
+        is_lookalike: true,
+      });
+      return;
+    }
+  }
+
+  let dob = dobRaw;
+  if (dobRaw) {
+    const dRes = parseAndValidateDate(dobRaw, {allowFuture: false, label: 'تاريخ الميلاد'});
+    if (!dRes.valid) {
+      res.status(400).json({error: dRes.warnings.join(' · ')});
+      return;
+    }
+    dob = dRes.iso;
+  }
+
+  let expiry = expiryRaw;
+  if (expiryRaw) {
+    const eRes = parseAndValidateDate(expiryRaw, {allowFuture: true, birthDateIso: dob || undefined, label: 'تاريخ الانتهاء'});
+    if (!eRes.valid) {
+      res.status(400).json({error: eRes.warnings.join(' · ')});
+      return;
+    }
+    expiry = eRes.iso;
+  }
+
+  const id = String(req.body?.id || '').trim() || newId();
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+
+  db.prepare(`
+    INSERT INTO persons (
+      id, full_name_ar, full_name_ar_original, normalized_name_ar, full_name_en, normalized_name_en,
+      passport_number, passport_number_original, normalized_passport, nationality, date_of_birth,
+      gender, passport_expiry, notes, raw_source_ids_json, created_at, updated_at, device_name, version
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 1)
+  `).run(
+    id,
+    fullNameAr,
+    fullNameAr,
+    normalizeArabic(fullNameAr),
+    fullNameEn,
+    normalizeEnglish(fullNameEn),
+    passport,
+    passport,
+    normPass,
+    nationality,
+    dob,
+    gender,
+    expiry,
+    notes,
+    ts,
+    ts,
+    dev
+  );
+
+  writeAuditLog(req.user!.id, req.user!.username, 'create', 'persons', id, `إضافة ملف شخص: ${fullNameAr || fullNameEn}`, {passport}, dev);
+  const created = db.prepare('SELECT * FROM persons WHERE id = ?').get(id);
+  res.status(201).json({person: created});
+});
+
+apiRouter.put('/persons/:id', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM persons WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({error: 'ملف الشخص غير موجود'});
+    return;
+  }
+
+  const conflictId = handleExpectedVersion(req, 'persons', existing, req.body || {});
+  if (conflictId) {
+    res.status(409).json({
+      error: 'تم اكتشاف تعارض تعديل مع جهاز آخر؛ تم حفظ النسختين في مركز حل التعارضات ولم يُحذف أي منهما',
+      conflict_id: conflictId,
+    });
+    return;
+  }
+
+  const fullNameAr = req.body?.full_name_ar !== undefined ? String(req.body.full_name_ar).trim() : String(existing.full_name_ar);
+  const fullNameEn = req.body?.full_name_en !== undefined ? String(req.body.full_name_en).trim() : String(existing.full_name_en);
+  const passport = req.body?.passport_number !== undefined ? String(req.body.passport_number).trim() : String(existing.passport_number);
+  const nationality = req.body?.nationality !== undefined ? String(req.body.nationality).trim() : String(existing.nationality);
+  const dob = req.body?.date_of_birth !== undefined ? String(req.body.date_of_birth).trim() : String(existing.date_of_birth);
+  const gender = req.body?.gender !== undefined ? String(req.body.gender).trim() : String(existing.gender);
+  const expiry = req.body?.passport_expiry !== undefined ? String(req.body.passport_expiry).trim() : String(existing.passport_expiry);
+  const notes = req.body?.notes !== undefined ? String(req.body.notes).trim() : String(existing.notes);
+
+  if (!fullNameAr && !fullNameEn) {
+    res.status(400).json({error: 'يجب إدخال الاسم العربي أو الإنجليزي'});
+    return;
+  }
+
+  const normPass = normalizePassport(passport);
+  if (normPass && !req.body?.allow_duplicate_passport) {
+    const dup = db
+      .prepare('SELECT id, full_name_ar, full_name_en, passport_number FROM persons WHERE normalized_passport = ? AND id != ? LIMIT 1')
+      .get(normPass, req.params.id) as {id: string; full_name_ar: string; full_name_en: string; passport_number: string} | undefined;
+    if (dup) {
+      res.status(409).json({error: `رقم الجواز مستخدم في ملف آخر: ${dup.full_name_ar || dup.full_name_en}`});
+      return;
+    }
+  }
+
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+  db.prepare(`
+    UPDATE persons
+    SET full_name_ar = ?, normalized_name_ar = ?, full_name_en = ?, normalized_name_en = ?,
+        passport_number = ?, normalized_passport = ?, nationality = ?, date_of_birth = ?,
+        gender = ?, passport_expiry = ?, notes = ?, updated_at = ?, device_name = ?, version = version + 1
+    WHERE id = ?
+  `).run(
+    fullNameAr,
+    normalizeArabic(fullNameAr),
+    fullNameEn,
+    normalizeEnglish(fullNameEn),
+    passport,
+    normPass,
+    nationality,
+    dob,
+    gender,
+    expiry,
+    notes,
+    ts,
+    dev,
+    req.params.id
+  );
+
+  writeAuditLog(req.user!.id, req.user!.username, 'update', 'persons', String(req.params.id), `تعديل ملف شخص: ${fullNameAr || fullNameEn}`, {}, dev);
+  const updated = db.prepare('SELECT * FROM persons WHERE id = ?').get(req.params.id);
+  res.json({person: updated});
+});
+
+apiRouter.delete('/persons/:id', requireRole('admin'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM persons WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({error: 'الملف غير موجود'});
+    return;
+  }
+  const evCount = (db.prepare('SELECT COUNT(*) as c FROM events WHERE person_id = ?').get(req.params.id) as {c: number}).c;
+  if (evCount > 0) {
+    res.status(400).json({error: `لا يمكن حذف ملف مرتبط بـ ${evCount} حدث؛ احذف الأحداث المرتبطة أولاً`});
+    return;
+  }
+  db.prepare('DELETE FROM persons WHERE id = ?').run(req.params.id);
+  writeAuditLog(req.user!.id, req.user!.username, 'delete', 'persons', String(req.params.id), `حذف ملف شخص: ${existing.full_name_ar || existing.full_name_en}`, {}, getDeviceNameFromReq(req));
+  res.json({ok: true});
+});
+
+// Safe Manual Merge of Two Person Records (explicit user decision only!)
+apiRouter.post('/persons/merge', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const sourceId = String(req.body?.source_person_id || '').trim();
+  const targetId = String(req.body?.target_person_id || '').trim();
+  if (!sourceId || !targetId || sourceId === targetId) {
+    res.status(400).json({error: 'يرجى اختيار سجلَّين مختلفين للدمج'});
+    return;
+  }
+
+  const db = getDb();
+  const source = db.prepare('SELECT * FROM persons WHERE id = ?').get(sourceId) as Record<string, unknown> | undefined;
+  const target = db.prepare('SELECT * FROM persons WHERE id = ?').get(targetId) as Record<string, unknown> | undefined;
+  if (!source || !target) {
+    res.status(404).json({error: 'تعذر العثور على أحد السجلَّين'});
+    return;
+  }
+
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+
+  const srcRaw = parseJsonSafe<string[]>(String(source.raw_source_ids_json || '[]'), []);
+  const tgtRaw = parseJsonSafe<string[]>(String(target.raw_source_ids_json || '[]'), []);
+  const mergedRaw = JSON.stringify(Array.from(new Set([...tgtRaw, ...srcRaw])));
+
+  const fillOrKeep = (tVal: unknown, sVal: unknown) => {
+    const t = String(tVal || '').trim();
+    return t || String(sVal || '').trim();
+  };
+
+  const mergedNotesParts = [String(target.notes || '').trim()];
+  if (String(source.notes || '').trim()) mergedNotesParts.push(String(source.notes || '').trim());
+  mergedNotesParts.push(
+    `[دمج يدوي ${ts.slice(0, 10)}] دُمج من السجل (${String(source.full_name_ar || source.full_name_en)} / ${String(source.passport_number || 'بدون جواز')})`
+  );
+  const mergedNotes = mergedNotesParts.filter(Boolean).join('\n');
+
+  const eventsMoved = (db.prepare('SELECT COUNT(*) as c FROM events WHERE person_id = ?').get(sourceId) as {c: number}).c;
+  const attachmentsMoved = (db.prepare('SELECT COUNT(*) as c FROM attachments WHERE person_id = ?').get(sourceId) as {c: number}).c;
+
+  db.exec('BEGIN');
+  try {
+    db.prepare('UPDATE events SET person_id = ?, updated_at = ?, device_name = ?, version = version + 1 WHERE person_id = ?').run(targetId, ts, dev, sourceId);
+    db.prepare('UPDATE attachments SET person_id = ?, updated_at = ?, device_name = ?, version = version + 1 WHERE person_id = ?').run(targetId, ts, dev, sourceId);
+
+    const newAr = fillOrKeep(target.full_name_ar, source.full_name_ar);
+    const newEn = fillOrKeep(target.full_name_en, source.full_name_en);
+    const newPass = fillOrKeep(target.passport_number, source.passport_number);
+
+    db.prepare(`
+      UPDATE persons
+      SET full_name_ar = ?, normalized_name_ar = ?, full_name_en = ?, normalized_name_en = ?,
+          passport_number = ?, normalized_passport = ?, nationality = ?, date_of_birth = ?,
+          gender = ?, passport_expiry = ?, notes = ?, raw_source_ids_json = ?,
+          updated_at = ?, device_name = ?, version = version + 1
+      WHERE id = ?
+    `).run(
+      newAr,
+      normalizeArabic(newAr),
+      newEn,
+      normalizeEnglish(newEn),
+      newPass,
+      normalizePassport(newPass),
+      fillOrKeep(target.nationality, source.nationality),
+      fillOrKeep(target.date_of_birth, source.date_of_birth),
+      fillOrKeep(target.gender, source.gender),
+      fillOrKeep(target.passport_expiry, source.passport_expiry),
+      mergedNotes,
+      mergedRaw,
+      ts,
+      dev,
+      targetId
+    );
+
+    db.prepare('DELETE FROM persons WHERE id = ?').run(sourceId);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    res.status(500).json({error: err instanceof Error ? err.message : 'فشلت عملية الدمج'});
+    return;
+  }
+
+  writeAuditLog(
+    req.user!.id,
+    req.user!.username,
+    'merge',
+    'persons',
+    targetId,
+    `دمج ملف (${source.full_name_ar || source.full_name_en}) داخل (${target.full_name_ar || target.full_name_en})`,
+    {source_id: sourceId, events_moved: eventsMoved, attachments_moved: attachmentsMoved},
+    dev
+  );
+
+  res.json({
+    ok: true,
+    person: db.prepare('SELECT * FROM persons WHERE id = ?').get(targetId),
+    events_moved: eventsMoved,
+    attachments_moved: attachmentsMoved,
+  });
+});
+
+// ---------- Entities CRUD ----------
+
+apiRouter.get('/entities', (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(`
+      SELECT en.*, (SELECT COUNT(*) FROM events e WHERE e.entity_id = en.id) as events_count
+      FROM entities en
+      ORDER BY en.name ASC
+    `)
+    .all();
+  res.json({entities: rows});
+});
+
+apiRouter.post('/entities', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) {
+    res.status(400).json({error: 'اسم الجهة مطلوب'});
+    return;
+  }
+  const entityType = String(req.body?.entity_type || 'جهة رسمية').trim();
+  const contactInfo = String(req.body?.contact_info || '').trim();
+  const notes = String(req.body?.notes || '').trim();
+  const aliases = Array.isArray(req.body?.aliases) ? req.body.aliases.map(String).filter(Boolean) : [];
+
+  const db = getDb();
+  const normName = normalizeArabic(name);
+  const dup = db.prepare('SELECT id, name FROM entities WHERE normalized_name = ? LIMIT 1').get(normName) as {id: string; name: string} | undefined;
+  if (dup) {
+    res.status(409).json({error: `الجهة مسجلة مسبقاً باسم: ${dup.name}`});
+    return;
+  }
+
+  const id = String(req.body?.id || '').trim() || newId();
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+  db.prepare(`
+    INSERT INTO entities (id, name, normalized_name, aliases_json, entity_type, contact_info, notes, raw_source_ids_json, created_at, updated_at, device_name, version)
+    VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 1)
+  `).run(id, name, normName, JSON.stringify(aliases), entityType, contactInfo, notes, ts, ts, dev);
+
+  writeAuditLog(req.user!.id, req.user!.username, 'create', 'entities', id, `إضافة جهة: ${name}`, {}, dev);
+  res.status(201).json({entity: db.prepare('SELECT * FROM entities WHERE id = ?').get(id)});
+});
+
+apiRouter.put('/entities/:id', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM entities WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({error: 'الجهة غير موجودة'});
+    return;
+  }
+  const conflictId = handleExpectedVersion(req, 'entities', existing, req.body || {});
+  if (conflictId) {
+    res.status(409).json({error: 'تعارض تعديل تم حفظه في مركز التعارضات', conflict_id: conflictId});
+    return;
+  }
+
+  const name = req.body?.name !== undefined ? String(req.body.name).trim() : String(existing.name);
+  if (!name) {
+    res.status(400).json({error: 'اسم الجهة مطلوب'});
+    return;
+  }
+  const entityType = req.body?.entity_type !== undefined ? String(req.body.entity_type).trim() : String(existing.entity_type);
+  const contactInfo = req.body?.contact_info !== undefined ? String(req.body.contact_info).trim() : String(existing.contact_info);
+  const notes = req.body?.notes !== undefined ? String(req.body.notes).trim() : String(existing.notes);
+  const aliasesJson = Array.isArray(req.body?.aliases) ? JSON.stringify(req.body.aliases.map(String).filter(Boolean)) : String(existing.aliases_json || '[]');
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+
+  db.prepare(`
+    UPDATE entities SET name = ?, normalized_name = ?, aliases_json = ?, entity_type = ?, contact_info = ?, notes = ?, updated_at = ?, device_name = ?, version = version + 1
+    WHERE id = ?
+  `).run(name, normalizeArabic(name), aliasesJson, entityType, contactInfo, notes, ts, dev, req.params.id);
+
+  writeAuditLog(req.user!.id, req.user!.username, 'update', 'entities', String(req.params.id), `تعديل جهة: ${name}`, {}, dev);
+  res.json({entity: db.prepare('SELECT * FROM entities WHERE id = ?').get(req.params.id)});
+});
+
+apiRouter.delete('/entities/:id', requireRole('admin'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM entities WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({error: 'الجهة غير موجودة'});
+    return;
+  }
+  db.prepare('DELETE FROM entities WHERE id = ?').run(req.params.id);
+  writeAuditLog(req.user!.id, req.user!.username, 'delete', 'entities', String(req.params.id), `حذف جهة: ${existing.name}`, {}, getDeviceNameFromReq(req));
+  res.json({ok: true});
+});
+
+// ---------- Events CRUD ----------
+
+apiRouter.get('/events', (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(`
+      SELECT e.*, p.full_name_ar, p.full_name_en, p.passport_number, p.nationality, en.name as entity_name
+      FROM events e
+      LEFT JOIN persons p ON p.id = e.person_id
+      LEFT JOIN entities en ON en.id = e.entity_id
+      ORDER BY e.event_date DESC, e.created_at DESC
+    `)
+    .all();
+  res.json({events: rows});
+});
+
+apiRouter.post('/events', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const personId = String(req.body?.person_id || '').trim();
+  const entityId = String(req.body?.entity_id || '').trim() || null;
+  const eventType = String(req.body?.event_type || '').trim();
+  const eventDateRaw = String(req.body?.event_date || '').trim();
+  const referenceNumber = String(req.body?.reference_number || '').trim();
+  const tripName = String(req.body?.trip_name || '').trim();
+  const status = String(req.body?.status || 'مكتمل').trim();
+  const description = String(req.body?.description || '').trim();
+
+  if (!personId || !eventType || !eventDateRaw) {
+    res.status(400).json({error: 'الشخص ونوع الحدث والتاريخ حقول إلزامية'});
+    return;
+  }
+
+  const db = getDb();
+  const person = db.prepare('SELECT id, date_of_birth, full_name_ar, full_name_en FROM persons WHERE id = ?').get(personId) as
+    | {id: string; date_of_birth: string; full_name_ar: string; full_name_en: string}
+    | undefined;
+  if (!person) {
+    res.status(400).json({error: 'ملف الشخص المحدد غير موجود'});
+    return;
+  }
+
+  const dRes = parseAndValidateDate(eventDateRaw, {allowFuture: false, birthDateIso: person.date_of_birth || undefined, label: 'تاريخ الحدث'});
+  if (!dRes.valid) {
+    res.status(400).json({error: dRes.warnings.join(' · ')});
+    return;
+  }
+
+  const id = String(req.body?.id || '').trim() || newId();
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+
+  db.prepare(`
+    INSERT INTO events (
+      id, person_id, entity_id, event_type, event_date, reference_number, normalized_reference,
+      trip_name, status, description, raw_source_ids_json, created_at, updated_at, device_name, version
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 1)
+  `).run(
+    id,
+    personId,
+    entityId,
+    eventType,
+    dRes.iso,
+    referenceNumber,
+    normalizeReference(referenceNumber),
+    tripName,
+    status,
+    description,
+    ts,
+    ts,
+    dev
+  );
+
+  writeAuditLog(req.user!.id, req.user!.username, 'create', 'events', id, `إضافة حدث (${eventType}) لملف: ${person.full_name_ar || person.full_name_en}`, {warnings: dRes.warnings}, dev);
+  const created = db
+    .prepare(`SELECT e.*, p.full_name_ar, p.full_name_en, en.name as entity_name FROM events e LEFT JOIN persons p ON p.id = e.person_id LEFT JOIN entities en ON en.id = e.entity_id WHERE e.id = ?`)
+    .get(id);
+  res.status(201).json({event: created, warnings: dRes.warnings});
+});
+
+apiRouter.put('/events/:id', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM events WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({error: 'الحدث غير موجود'});
+    return;
+  }
+  const conflictId = handleExpectedVersion(req, 'events', existing, req.body || {});
+  if (conflictId) {
+    res.status(409).json({error: 'تعارض تعديل تم حفظه في مركز التعارضات', conflict_id: conflictId});
+    return;
+  }
+
+  const personId = req.body?.person_id !== undefined ? String(req.body.person_id).trim() : String(existing.person_id);
+  const entityId = req.body?.entity_id !== undefined ? (String(req.body.entity_id).trim() || null) : (existing.entity_id as string | null);
+  const eventType = req.body?.event_type !== undefined ? String(req.body.event_type).trim() : String(existing.event_type);
+  const eventDate = req.body?.event_date !== undefined ? String(req.body.event_date).trim() : String(existing.event_date);
+  const referenceNumber = req.body?.reference_number !== undefined ? String(req.body.reference_number).trim() : String(existing.reference_number);
+  const tripName = req.body?.trip_name !== undefined ? String(req.body.trip_name).trim() : String(existing.trip_name);
+  const status = req.body?.status !== undefined ? String(req.body.status).trim() : String(existing.status);
+  const description = req.body?.description !== undefined ? String(req.body.description).trim() : String(existing.description);
+
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+  db.prepare(`
+    UPDATE events SET person_id = ?, entity_id = ?, event_type = ?, event_date = ?, reference_number = ?, normalized_reference = ?,
+      trip_name = ?, status = ?, description = ?, updated_at = ?, device_name = ?, version = version + 1
+    WHERE id = ?
+  `).run(personId, entityId, eventType, eventDate, referenceNumber, normalizeReference(referenceNumber), tripName, status, description, ts, dev, req.params.id);
+
+  writeAuditLog(req.user!.id, req.user!.username, 'update', 'events', String(req.params.id), `تعديل حدث: ${eventType}`, {}, dev);
+  res.json({event: db.prepare('SELECT * FROM events WHERE id = ?').get(req.params.id)});
+});
+
+apiRouter.delete('/events/:id', requireRole('admin'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM events WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({error: 'الحدث غير موجود'});
+    return;
+  }
+  db.prepare('DELETE FROM events WHERE id = ?').run(req.params.id);
+  writeAuditLog(req.user!.id, req.user!.username, 'delete', 'events', String(req.params.id), `حذف حدث: ${existing.event_type}`, {}, getDeviceNameFromReq(req));
+  res.json({ok: true});
+});
+
+// ---------- Attachments CRUD ----------
+
+apiRouter.get('/attachments', (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(`
+      SELECT a.*, p.full_name_ar, p.full_name_en, e.event_type, e.event_date,
+             r.original_filename, r.file_extension, r.mime_type, r.received_at
+      FROM attachments a
+      LEFT JOIN persons p ON p.id = a.person_id
+      LEFT JOIN events e ON e.id = a.event_id
+      LEFT JOIN raw_items r ON r.id = a.raw_item_id
+      ORDER BY a.created_at DESC
+    `)
+    .all();
+  res.json({attachments: rows});
+});
+
+apiRouter.post('/attachments', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const title = String(req.body?.title || '').trim();
+  if (!title) {
+    res.status(400).json({error: 'عنوان المرفق مطلوب'});
+    return;
+  }
+  const db = getDb();
+  const id = newId();
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+  db.prepare(`
+    INSERT INTO attachments (id, title, person_id, event_id, raw_item_id, file_type, notes, created_at, updated_at, device_name, version)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+  `).run(
+    id,
+    title,
+    req.body?.person_id || null,
+    req.body?.event_id || null,
+    req.body?.raw_item_id || null,
+    String(req.body?.file_type || 'مستند').trim(),
+    String(req.body?.notes || '').trim(),
+    ts,
+    ts,
+    dev
+  );
+  writeAuditLog(req.user!.id, req.user!.username, 'create', 'attachments', id, `إضافة مرفق: ${title}`, {}, dev);
+  res.status(201).json({attachment: db.prepare('SELECT * FROM attachments WHERE id = ?').get(id)});
+});
+
+apiRouter.put('/attachments/:id', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({error: 'المرفق غير موجود'});
+    return;
+  }
+  const title = req.body?.title !== undefined ? String(req.body.title).trim() : String(existing.title);
+  if (!title) {
+    res.status(400).json({error: 'عنوان المرفق مطلوب'});
+    return;
+  }
+  const personId = req.body?.person_id !== undefined ? (String(req.body.person_id).trim() || null) : (existing.person_id as string | null);
+  const eventId = req.body?.event_id !== undefined ? (String(req.body.event_id).trim() || null) : (existing.event_id as string | null);
+  const rawItemId = req.body?.raw_item_id !== undefined ? (String(req.body.raw_item_id).trim() || null) : (existing.raw_item_id as string | null);
+  const fileType = req.body?.file_type !== undefined ? String(req.body.file_type).trim() : String(existing.file_type);
+  const notes = req.body?.notes !== undefined ? String(req.body.notes).trim() : String(existing.notes);
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+
+  db.prepare(`
+    UPDATE attachments SET title = ?, person_id = ?, event_id = ?, raw_item_id = ?, file_type = ?, notes = ?, updated_at = ?, device_name = ?, version = version + 1
+    WHERE id = ?
+  `).run(title, personId, eventId, rawItemId, fileType, notes, ts, dev, req.params.id);
+
+  writeAuditLog(req.user!.id, req.user!.username, 'update', 'attachments', String(req.params.id), `تعديل مرفق: ${title}`, {}, dev);
+  res.json({attachment: db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id)});
+});
+
+apiRouter.delete('/attachments/:id', requireRole('admin'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  db.prepare('DELETE FROM attachments WHERE id = ?').run(req.params.id);
+  writeAuditLog(req.user!.id, req.user!.username, 'delete', 'attachments', String(req.params.id), 'حذف ربط مرفق (يبقى الملف الخام محفوظاً)', {}, getDeviceNameFromReq(req));
+  res.json({ok: true});
+});
+
+// ---------- Raw Vault (IMMUTABLE — NO EDIT OR DELETE ENDPOINTS!) ----------
+
+apiRouter.get('/raw-items', (req, res) => {
+  const statusFilter = String(req.query.status || '').trim();
+  const db = getDb();
+  const sql = statusFilter
+    ? 'SELECT id, original_filename, stored_filename, relative_path, mime_type, file_extension, file_size, sha256_hash, received_at, sender_name, sender_entity_id, sender_entity_name, status, is_legacy_import, duplicate_of_id, processing_notes, created_at, updated_at, device_name FROM raw_items WHERE status = ? ORDER BY received_at DESC'
+    : 'SELECT id, original_filename, stored_filename, relative_path, mime_type, file_extension, file_size, sha256_hash, received_at, sender_name, sender_entity_id, sender_entity_name, status, is_legacy_import, duplicate_of_id, processing_notes, created_at, updated_at, device_name FROM raw_items ORDER BY received_at DESC';
+  const rows = statusFilter ? db.prepare(sql).all(statusFilter) : db.prepare(sql).all();
+  res.json({raw_items: rows});
+});
+
+apiRouter.get('/raw-items/:id', (req, res) => {
+  const db = getDb();
+  const item = db.prepare('SELECT * FROM raw_items WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!item) {
+    res.status(404).json({error: 'الملف الخام غير موجود'});
+    return;
+  }
+  const dupInfo = item.duplicate_of_id
+    ? db.prepare('SELECT id, original_filename, received_at, status FROM raw_items WHERE id = ?').get(String(item.duplicate_of_id))
+    : null;
+  res.json({
+    item: {
+      ...item,
+      review_draft: parseJsonSafe<ReviewDraft | null>(String(item.review_draft_json || 'null'), null),
+      ocr_words: parseJsonSafe(String(item.ocr_words_json || '[]'), []),
+      mrz: parseJsonSafe(String(item.mrz_json || 'null'), null),
+      duplicate_info: dupInfo,
+    },
+  });
+});
+
+// Stream immutable raw file safely (strictly read-only, confined inside RAW_VAULT_DIR)
+apiRouter.get('/raw-items/:id/file', (req, res) => {
+  const db = getDb();
+  const item = db.prepare('SELECT original_filename, relative_path, mime_type FROM raw_items WHERE id = ?').get(req.params.id) as
+    | {original_filename: string; relative_path: string; mime_type: string}
+    | undefined;
+  if (!item) {
+    res.status(404).json({error: 'الملف غير موجود'});
+    return;
+  }
+  const absPath = resolveVaultFile(item.relative_path);
+  if (!absPath || !fs.existsSync(absPath)) {
+    res.status(404).json({error: 'تعذر العثور على الملف الأصلي'});
+    return;
+  }
+  const stat = fs.statSync(absPath);
+  res.setHeader('Content-Type', item.mime_type || 'application/octet-stream');
+  res.setHeader('Content-Length', String(stat.size));
+  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(item.original_filename)}`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  fs.createReadStream(absPath).pipe(res);
+});
+
+// Upload single or batch files using disk temp storage (always saved to raw vault FIRST before processing!)
+apiRouter.post('/raw-items/upload', requireRole('admin', 'data_entry'), uploadRawDisk.array('files', 30), async (req: AuthedRequest, res) => {
+  const files = (req.files as Express.Multer.File[]) || [];
+  if (files.length === 0) {
+    res.status(400).json({error: 'يرجى اختيار ملف واحد على الأقل'});
+    return;
+  }
+
+  const senderName = String(req.body?.sender_name || req.user!.full_name || '').trim();
+  const senderEntityId = String(req.body?.sender_entity_id || '').trim() || null;
+  const senderEntityName = String(req.body?.sender_entity_name || '').trim();
+  const isLegacy = req.body?.is_legacy_import === 'true' || req.body?.is_legacy_import === '1';
+  const autoProcess = req.body?.auto_process !== 'false';
+  const linkPersonId = String(req.body?.person_id || '').trim() || null;
+  const linkEventId = String(req.body?.event_id || '').trim() || null;
+  const attachmentTitle = String(req.body?.attachment_title || '').trim();
+
+  const results = [];
+  try {
+    for (const file of files) {
+      // Fix UTF-8 filenames from multipart headers
+      let originalName = file.originalname;
+      try {
+        const decoded = Buffer.from(file.originalname, 'latin1').toString('utf8');
+        if (/[\u0600-\u06FF]/.test(decoded)) originalName = decoded;
+      } catch {
+        // keep original
+      }
+
+      const fileBuf = fs.readFileSync(file.path);
+      const saved = saveToRawVault(fileBuf, originalName, file.mimetype, senderName, senderEntityId, senderEntityName, isLegacy);
+      writeAuditLog(
+        req.user!.id,
+        req.user!.username,
+        'raw_upload',
+        'raw_items',
+        saved.rawItemId,
+        `استقبال ملف خام: ${originalName}${saved.duplicateOf ? ' (مكرر)' : ''}`,
+        {sha256: saved.sha256, path: saved.relativePath},
+        getDeviceNameFromReq(req)
+      );
+
+      // Optional direct link to a Person Dossier as an Attachment
+      let attachmentId: string | null = null;
+      if (linkPersonId) {
+        const db = getDb();
+        const ts = nowIso();
+        const dev = getDeviceNameFromReq(req);
+        attachmentId = newId();
+        db.prepare(`
+          INSERT INTO attachments (id, title, person_id, event_id, raw_item_id, file_type, notes, created_at, updated_at, device_name, version)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+        `).run(
+          attachmentId,
+          attachmentTitle || originalName,
+          linkPersonId,
+          linkEventId,
+          saved.rawItemId,
+          file.mimetype.startsWith('image/') ? 'صورة / وثيقة' : 'مستند',
+          'رُفع مباشرة من ملف الشخص',
+          ts,
+          ts,
+          dev
+        );
+        const pRow = db.prepare('SELECT raw_source_ids_json FROM persons WHERE id = ?').get(linkPersonId) as {raw_source_ids_json?: string} | undefined;
+        if (pRow) {
+          db.prepare('UPDATE persons SET raw_source_ids_json = ?, updated_at = ?, device_name = ?, version = version + 1 WHERE id = ?').run(
+            appendUniqueId(pRow.raw_source_ids_json, saved.rawItemId),
+            ts,
+            dev,
+            linkPersonId
+          );
+        }
+      }
+
+      let draft: ReviewDraft | null = null;
+      // Never auto-process duplicates unless user explicitly orders reprocessing
+      if (autoProcess && !saved.duplicateOf) {
+        try {
+          const proc = await processRawItem(saved.rawItemId);
+          draft = proc.draft;
+        } catch {
+          // Raw file remains safely stored even if processing failed
+        }
+      }
+
+      results.push({
+        id: saved.rawItemId,
+        attachment_id: attachmentId,
+        original_filename: originalName,
+        relative_path: saved.relativePath,
+        sha256: saved.sha256,
+        duplicate_of: saved.duplicateOf,
+        draft,
+      });
+    }
+  } finally {
+    for (const file of files) safeUnlink(file.path);
+  }
+
+  res.status(201).json({uploaded: results});
+});
+
+// Explicitly process or reprocess a raw item (including duplicates when commanded by user)
+apiRouter.post('/raw-items/:id/process', requireRole('admin', 'data_entry'), async (req: AuthedRequest, res) => {
+  try {
+    const proc = await processRawItem(req.params.id);
+    writeAuditLog(req.user!.id, req.user!.username, 'raw_process', 'raw_items', String(req.params.id), 'تشغيل / إعادة معالجة ملف خام', {}, getDeviceNameFromReq(req));
+    res.json({draft: proc.draft, extracted_text: proc.extractedText});
+  } catch (err) {
+    res.status(500).json({error: err instanceof Error ? err.message : 'فشل معالجة الملف'});
+  }
+});
+
+// Submit client-side offline Tesseract.js OCR + bounding boxes + MRZ
+apiRouter.post('/raw-items/:id/ocr-result', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  try {
+    const text = String(req.body?.text || '');
+    const words = Array.isArray(req.body?.words) ? req.body.words : [];
+    const mrzOverride = req.body?.mrz_text ? String(req.body.mrz_text) : undefined;
+    const engine = req.body?.engine === 'tesseract_cli' ? 'tesseract_cli' : 'browser_tesseract';
+    const out = applyClientOcrResult(req.params.id, text, words, engine, mrzOverride);
+    writeAuditLog(req.user!.id, req.user!.username, 'ocr_complete', 'raw_items', String(req.params.id), 'تحديث نتيجة OCR وMRZ في شاشة المراجعة', {engine}, getDeviceNameFromReq(req));
+    res.json(out);
+  } catch (err) {
+    res.status(400).json({error: err instanceof Error ? err.message : 'خطأ في حفظ نتيجة OCR'});
+  }
+});
+
+// Parse MRZ directly from text (used by OCR studio & Android camera preview)
+apiRouter.post('/ocr/parse-mrz', (req, res) => {
+  const text = String(req.body?.text || '');
+  const mrz = parseMrzFromText(text);
+  const db = getDb();
+  const entities = db.prepare('SELECT name FROM entities').all() as Array<{name: string}>;
+  const highlights = extractStructuredHighlights(text, entities);
+  let matchedPerson = null;
+  if (mrz?.passport_number) {
+    const np = normalizePassport(mrz.passport_number);
+    matchedPerson = db.prepare('SELECT id, full_name_ar, full_name_en, passport_number, nationality FROM persons WHERE normalized_passport = ? LIMIT 1').get(np) || null;
+  }
+  res.json({mrz, highlights, matched_person: matchedPerson});
+});
+
+// Record correction learning decision (accepted / rejected)
+apiRouter.post('/corrections/decision', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const ruleType = String(req.body?.rule_type || 'general').trim();
+  const original = String(req.body?.original_value || '').trim();
+  const corrected = String(req.body?.corrected_value || '').trim();
+  const decision = req.body?.decision === 'rejected' ? 'rejected' : 'accepted';
+  if (!original || !corrected) {
+    res.status(400).json({error: 'القيمة الأصلية والمقترحة مطلوبتان'});
+    return;
+  }
+  const db = getDb();
+  const existing = db
+    .prepare('SELECT id, usage_count FROM correction_rules WHERE rule_type = ? AND original_value = ? AND corrected_value = ? LIMIT 1')
+    .get(ruleType, original, corrected) as {id: string; usage_count: number} | undefined;
+  const ts = nowIso();
+  if (existing) {
+    db.prepare('UPDATE correction_rules SET decision = ?, usage_count = usage_count + 1, updated_at = ?, version = version + 1 WHERE id = ?').run(
+      decision,
+      ts,
+      existing.id
+    );
+  } else {
+    db.prepare(`
+      INSERT INTO correction_rules (id, rule_type, original_value, corrected_value, decision, usage_count, created_at, updated_at, device_name, version)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 1)
+    `).run(newId(), ruleType, original, corrected, decision, ts, ts, getDeviceNameFromReq(req));
+  }
+  res.json({ok: true});
+});
+
+// Confirm Review Screen -> Commit approved rows into main tables & link every record back to raw item
+apiRouter.post('/raw-items/:id/commit-review', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const rawItem = db.prepare('SELECT * FROM raw_items WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!rawItem) {
+    res.status(404).json({error: 'الملف الخام غير موجود'});
+    return;
+  }
+  const rows = (req.body?.rows as ReviewRow[]) || [];
+  const targetCategory = String(req.body?.target_category || '').trim().slice(0, 120);
+  const includedRows = rows.filter((r) => r && r.included && r.action !== 'skip');
+  if (includedRows.length === 0) {
+    res.status(400).json({error: 'لا توجد صفوف محددة للاعتماد'});
+    return;
+  }
+
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+  const rawId = String(rawItem.id);
+  let createdPersons = 0;
+  let createdEvents = 0;
+  let createdEntities = 0;
+  let linkedExisting = 0;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const row of includedRows) {
+      const d = row.data;
+      if (!d) continue;
+
+      // Resolve or create entity
+      let entityId: string | null = row.matched_entity_id || null;
+      const entityName = (d.entity_name || String(rawItem.sender_entity_name || '')).trim();
+      if (!entityId && entityName) {
+        const normEnt = normalizeArabic(entityName);
+        const foundEnt = db.prepare('SELECT id, raw_source_ids_json FROM entities WHERE normalized_name = ? LIMIT 1').get(normEnt) as
+          | {id: string; raw_source_ids_json: string}
+          | undefined;
+        if (foundEnt) {
+          entityId = foundEnt.id;
+          db.prepare('UPDATE entities SET raw_source_ids_json = ?, updated_at = ? WHERE id = ?').run(
+            appendUniqueId(foundEnt.raw_source_ids_json, rawId),
+            ts,
+            entityId
+          );
+        } else {
+          entityId = newId();
+          db.prepare(`
+            INSERT INTO entities (id, name, normalized_name, aliases_json, entity_type, contact_info, notes, raw_source_ids_json, created_at, updated_at, device_name, version)
+            VALUES (?, ?, ?, '[]', 'جهة واردة', '', '', ?, ?, ?, ?, 1)
+          `).run(entityId, entityName, normEnt, JSON.stringify([rawId]), ts, ts, dev);
+          createdEntities++;
+        }
+      }
+
+      // Resolve or create person
+      let personId: string | null = null;
+      if ((row.action === 'add_event_to_existing' || row.action === 'link_candidate') && row.matched_person_id) {
+        const exP = db.prepare('SELECT id, raw_source_ids_json FROM persons WHERE id = ?').get(row.matched_person_id) as
+          | {id: string; raw_source_ids_json: string}
+          | undefined;
+        if (exP) {
+          personId = exP.id;
+          db.prepare('UPDATE persons SET raw_source_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(
+            appendUniqueId(exP.raw_source_ids_json, rawId),
+            ts,
+            personId
+          );
+          linkedExisting++;
+        }
+      }
+
+      if (!personId) {
+        const normPass = normalizePassport(d.passport_number || '');
+        if (normPass) {
+          const exByPass = db.prepare('SELECT id, raw_source_ids_json FROM persons WHERE normalized_passport = ? LIMIT 1').get(normPass) as
+            | {id: string; raw_source_ids_json: string}
+            | undefined;
+          if (exByPass) {
+            personId = exByPass.id;
+            db.prepare('UPDATE persons SET raw_source_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(
+              appendUniqueId(exByPass.raw_source_ids_json, rawId),
+              ts,
+              personId
+            );
+            linkedExisting++;
+          }
+        }
+      }
+
+      if (!personId) {
+        personId = newId();
+        db.prepare(`
+          INSERT INTO persons (
+            id, full_name_ar, full_name_ar_original, normalized_name_ar, full_name_en, normalized_name_en,
+            passport_number, passport_number_original, normalized_passport, nationality, date_of_birth,
+            gender, passport_expiry, notes, raw_source_ids_json, created_at, updated_at, device_name, version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 1)
+        `).run(
+          personId,
+          d.full_name_ar || '',
+          d.full_name_ar_original || d.full_name_ar || '',
+          normalizeArabic(d.full_name_ar || ''),
+          d.full_name_en || '',
+          normalizeEnglish(d.full_name_en || ''),
+          d.passport_number || '',
+          d.passport_number_original || d.passport_number || '',
+          normalizePassport(d.passport_number || ''),
+          d.nationality || '',
+          d.date_of_birth || '',
+          d.gender || '',
+          d.passport_expiry || '',
+          JSON.stringify([rawId]),
+          ts,
+          ts,
+          dev
+        );
+        createdPersons++;
+      }
+
+      // Create linked event
+      const evId = newId();
+      const evDate = d.event_date && /^\d{4}-\d{2}-\d{2}$/.test(d.event_date) ? d.event_date : ts.slice(0, 10);
+      db.prepare(`
+        INSERT INTO events (
+          id, person_id, entity_id, event_type, event_date, reference_number, normalized_reference,
+          trip_name, status, description, raw_source_ids_json, created_at, updated_at, device_name, version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      `).run(
+        evId,
+        personId,
+        entityId,
+        targetCategory && (!d.event_type || d.event_type === 'وارد مستند' || d.event_type === 'حدث مسجل')
+          ? targetCategory
+          : d.event_type || targetCategory || 'وارد مستند',
+        evDate,
+        d.reference_number || '',
+        normalizeReference(d.reference_number || ''),
+        d.trip_name || '',
+        d.status || 'قيد المتابعة',
+        d.description || '',
+        JSON.stringify([rawId]),
+        ts,
+        ts,
+        dev
+      );
+      createdEvents++;
+
+      // Link attachment to event & raw file
+      db.prepare(`
+        INSERT INTO attachments (id, title, person_id, event_id, raw_item_id, file_type, notes, created_at, updated_at, device_name, version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      `).run(
+        newId(),
+        `أصل الوارد: ${rawItem.original_filename}`,
+        personId,
+        evId,
+        rawId,
+        String(rawItem.file_extension || 'ملف'),
+        `مربوط تلقائياً من شاشة المراجعة`,
+        ts,
+        ts,
+        dev
+      );
+    }
+
+    db.prepare(`
+      UPDATE raw_items
+      SET status = 'processed', processing_notes = ?, updated_at = ?, version = version + 1
+      WHERE id = ?
+    `).run(
+      `تمت المعالجة والاعتماد${targetCategory ? ` (${targetCategory})` : ''}: ${createdPersons} شخص جديد، ${linkedExisting} ربط موجود، ${createdEvents} حدث`,
+      ts,
+      rawId
+    );
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    res.status(500).json({error: err instanceof Error ? err.message : 'فشل حفظ السجلات المعتمدة'});
+    return;
+  }
+
+  writeAuditLog(
+    req.user!.id,
+    req.user!.username,
+    'review_commit',
+    'raw_items',
+    rawId,
+    `اعتماد مراجعة الملف ${rawItem.original_filename}: ${createdPersons} شخص، ${createdEvents} حدث، ${linkedExisting} ربط`,
+    {createdPersons, createdEvents, createdEntities, linkedExisting},
+    dev
+  );
+
+  res.json({
+    ok: true,
+    created_persons: createdPersons,
+    created_events: createdEvents,
+    created_entities: createdEntities,
+    linked_existing: linkedExisting,
+  });
+});
+
+// ---------- Name Dictionary & Learned Corrections ----------
+
+apiRouter.get('/dictionary', (_req, res) => {
+  const db = getDb();
+  const entries = db.prepare('SELECT * FROM name_dictionary ORDER BY arabic_canonical ASC').all();
+  const rules = db.prepare('SELECT * FROM correction_rules ORDER BY updated_at DESC LIMIT 100').all();
+  res.json({entries, rules});
+});
+
+apiRouter.post('/dictionary', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const arCan = String(req.body?.arabic_canonical || '').trim();
+  const enCan = String(req.body?.english_canonical || '').trim();
+  const arVars = Array.isArray(req.body?.arabic_variants) ? req.body.arabic_variants.map(String).filter(Boolean) : [];
+  const enVars = Array.isArray(req.body?.english_variants) ? req.body.english_variants.map(String).filter(Boolean) : [];
+  if (!arCan || !enCan) {
+    res.status(400).json({error: 'الاسم العربي والإنجليزي المعتمدان مطلوبان'});
+    return;
+  }
+  const db = getDb();
+  const id = newId();
+  const ts = nowIso();
+  db.prepare(`
+    INSERT INTO name_dictionary (id, arabic_canonical, arabic_variants_json, english_canonical, english_variants_json, created_at, updated_at, device_name, version)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+  `).run(id, arCan, JSON.stringify(arVars), enCan, JSON.stringify(enVars), ts, ts, getDeviceNameFromReq(req));
+  res.status(201).json({entry: db.prepare('SELECT * FROM name_dictionary WHERE id = ?').get(id)});
+});
+
+apiRouter.delete('/dictionary/:id', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  db.prepare('DELETE FROM name_dictionary WHERE id = ?').run(req.params.id);
+  writeAuditLog(req.user!.id, req.user!.username, 'delete', 'name_dictionary', String(req.params.id), 'حذف مدخل من قاموس الأسماء', {}, getDeviceNameFromReq(req));
+  res.json({ok: true});
+});
+
+apiRouter.put('/corrections/:id', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const decision = req.body?.decision === 'rejected' ? 'rejected' : 'accepted';
+  db.prepare('UPDATE correction_rules SET decision = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(decision, nowIso(), req.params.id);
+  writeAuditLog(req.user!.id, req.user!.username, 'update', 'correction_rules', String(req.params.id), `تحديث حالة قاعدة تعلم إلى: ${decision}`, {}, getDeviceNameFromReq(req));
+  res.json({rule: db.prepare('SELECT * FROM correction_rules WHERE id = ?').get(req.params.id)});
+});
+
+apiRouter.delete('/corrections/:id', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  db.prepare('DELETE FROM correction_rules WHERE id = ?').run(req.params.id);
+  writeAuditLog(req.user!.id, req.user!.username, 'delete', 'correction_rules', String(req.params.id), 'حذف قاعدة تصحيح متعلمة', {}, getDeviceNameFromReq(req));
+  res.json({ok: true});
+});
+
+// ---------- Reports & Excel Export ----------
+
+apiRouter.get('/reports/query', (req, res) => {
+  const db = getDb();
+  const dateFrom = String(req.query.date_from || '').trim();
+  const dateTo = String(req.query.date_to || '').trim();
+  const entityId = String(req.query.entity_id || '').trim();
+  const nationality = normalizeArabic(String(req.query.nationality || ''));
+  const eventType = normalizeArabic(String(req.query.event_type || ''));
+  const status = normalizeArabic(String(req.query.status || ''));
+  const tripName = normalizeArabic(String(req.query.trip_name || ''));
+
+  const rows = db
+    .prepare(`
+      SELECT e.id, e.event_type, e.event_date, e.reference_number, e.trip_name, e.status, e.description,
+             p.id as person_id, p.full_name_ar, p.full_name_en, p.passport_number, p.nationality, p.date_of_birth, p.gender,
+             en.name as entity_name, e.device_name, e.created_at
+      FROM events e
+      LEFT JOIN persons p ON p.id = e.person_id
+      LEFT JOIN entities en ON en.id = e.entity_id
+      ORDER BY e.event_date DESC, p.full_name_ar ASC
+    `)
+    .all() as Array<Record<string, unknown>>;
+
+  const filtered = rows.filter((r) => {
+    if (dateFrom && String(r.event_date || '') < dateFrom) return false;
+    if (dateTo && String(r.event_date || '') > dateTo) return false;
+    if (entityId && r.entity_name !== entityId) {
+      // Check entity_id match via separate lookup if UUID
+      if (entityId.length > 20) return false;
+    }
+    if (nationality && !normalizeArabic(String(r.nationality || '')).includes(nationality)) return false;
+    if (eventType && !normalizeArabic(String(r.event_type || '')).includes(eventType)) return false;
+    if (status && !normalizeArabic(String(r.status || '')).includes(status)) return false;
+    if (tripName && !normalizeArabic(String(r.trip_name || '')).includes(tripName) && !normalizeArabic(String(r.reference_number || '')).includes(tripName)) return false;
+    return true;
+  });
+
+  // Breakdown counts
+  const byNationality: Record<string, number> = {};
+  const byEntity: Record<string, number> = {};
+  const byType: Record<string, number> = {};
+  for (const r of filtered) {
+    const nat = String(r.nationality || 'غير محدد');
+    const ent = String(r.entity_name || 'بدون جهة');
+    const typ = String(r.event_type || 'أخرى');
+    byNationality[nat] = (byNationality[nat] || 0) + 1;
+    byEntity[ent] = (byEntity[ent] || 0) + 1;
+    byType[typ] = (byType[typ] || 0) + 1;
+  }
+
+  res.json({rows: filtered, breakdown: {by_nationality: byNationality, by_entity: byEntity, by_type: byType}});
+});
+
+apiRouter.post('/reports/export-excel', (req: AuthedRequest, res) => {
+  const rows = (req.body?.rows as Array<Record<string, unknown>>) || [];
+  const title = String(req.body?.title || 'تقرير_السجل_الموحد').replace(/[<>:"/\\|?*]/g, '_');
+
+  const sheetData = rows.map((r, i) => ({
+    'م': i + 1,
+    'الاسم العربي': r.full_name_ar || '',
+    'الاسم الإنجليزي': r.full_name_en || '',
+    'رقم الجواز': r.passport_number || '',
+    'الجنسية': r.nationality || '',
+    'تاريخ الميلاد': r.date_of_birth || '',
+    'الجهة': r.entity_name || '',
+    'نوع الحدث': r.event_type || '',
+    'تاريخ الحدث': r.event_date || '',
+    'المرجع / المحضر': r.reference_number || '',
+    'الرحلة / الكشف': r.trip_name || '',
+    'الحالة': r.status || '',
+    'الوصف': r.description || '',
+  }));
+
+  const ws = XLSX.utils.json_to_sheet(sheetData);
+  const wb = XLSX.utils.book_new();
+  wb.Workbook = {Views: [{RTL: true}]};
+  XLSX.utils.book_append_sheet(wb, ws, 'التقرير');
+  const buf = XLSX.write(wb, {type: 'buffer', bookType: 'xlsx'}) as Buffer;
+
+  writeAuditLog(req.user!.id, req.user!.username, 'export_excel', 'reports', title, `تصدير تقرير إكسل (${rows.length} صف)`, {}, getDeviceNameFromReq(req));
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Length', String(buf.length));
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(title)}.xlsx`);
+  res.send(buf);
+});
+
+// ---------- Users Management (Admin Only) ----------
+
+apiRouter.get('/users', requireRole('admin'), (_req, res) => {
+  const db = getDb();
+  const users = db
+    .prepare('SELECT id, username, full_name, role, is_active, created_at, updated_at, device_name FROM users ORDER BY created_at ASC')
+    .all();
+  res.json({users});
+});
+
+apiRouter.post('/users', requireRole('admin'), (req: AuthedRequest, res) => {
+  const username = String(req.body?.username || '').trim().toLowerCase();
+  const fullName = String(req.body?.full_name || '').trim();
+  const password = String(req.body?.password || '');
+  const role = String(req.body?.role || 'data_entry') as UserRole;
+  if (!username || !fullName || password.length < 6) {
+    res.status(400).json({error: 'اسم المستخدم والاسم الكامل وكلمة المرور (6 أحرف على الأقل) مطلوبة'});
+    return;
+  }
+  if (!['admin', 'data_entry', 'viewer'].includes(role)) {
+    res.status(400).json({error: 'صلاحية غير صالحة'});
+    return;
+  }
+  const db = getDb();
+  const exists = db.prepare('SELECT id FROM users WHERE LOWER(username) = ?').get(username);
+  if (exists) {
+    res.status(409).json({error: 'اسم المستخدم مسجل مسبقاً'});
+    return;
+  }
+  const id = newId();
+  const ts = nowIso();
+  db.prepare(`
+    INSERT INTO users (id, username, full_name, password_hash, role, is_active, created_at, updated_at, device_name, version)
+    VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 1)
+  `).run(id, username, fullName, hashPassword(password), role, ts, ts, getDeviceNameFromReq(req));
+  writeAuditLog(req.user!.id, req.user!.username, 'create', 'users', id, `إنشاء مستخدم جديد: ${username} (${role})`, {}, getDeviceNameFromReq(req));
+  res.status(201).json({user: db.prepare('SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?').get(id)});
+});
+
+apiRouter.put('/users/:id', requireRole('admin'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT id, username, full_name, role, is_active FROM users WHERE id = ?').get(req.params.id) as AuthUser | undefined;
+  if (!existing) {
+    res.status(404).json({error: 'المستخدم غير موجود'});
+    return;
+  }
+  const fullName = req.body?.full_name !== undefined ? String(req.body.full_name).trim() : existing.full_name;
+  const role = (req.body?.role !== undefined ? String(req.body.role) : existing.role) as UserRole;
+  const isActive = req.body?.is_active !== undefined ? (req.body.is_active ? 1 : 0) : existing.is_active;
+  const newPassword = req.body?.password ? String(req.body.password) : '';
+
+  if (newPassword && newPassword.length < 6) {
+    res.status(400).json({error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل'});
+    return;
+  }
+
+  // Prevent locking the system out by disabling or demoting the last active admin
+  if (existing.role === 'admin' && existing.is_active === 1 && (role !== 'admin' || isActive === 0)) {
+    const otherAdmins = (
+      db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?").get(req.params.id) as {c: number}
+    ).c;
+    if (otherAdmins === 0) {
+      res.status(400).json({error: 'لا يمكن تعطيل أو خفض صلاحية آخر مدير فعّال في النظام'});
+      return;
+    }
+  }
+
+  if (newPassword) {
+    db.prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, password_hash = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(
+      fullName,
+      role,
+      isActive,
+      hashPassword(newPassword),
+      nowIso(),
+      req.params.id
+    );
+  } else {
+    db.prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(
+      fullName,
+      role,
+      isActive,
+      nowIso(),
+      req.params.id
+    );
+  }
+  writeAuditLog(req.user!.id, req.user!.username, 'update', 'users', String(req.params.id), `تحديث صلاحيات المستخدم: ${existing.username}`, {role, isActive, password_changed: Boolean(newPassword)}, getDeviceNameFromReq(req));
+  res.json({user: db.prepare('SELECT id, username, full_name, role, is_active FROM users WHERE id = ?').get(req.params.id)});
+});
+
+// ---------- Audit Log ----------
+
+apiRouter.get('/audit-logs', requireRole('admin'), (req, res) => {
+  const limit = Math.min(500, Number(req.query.limit || 200));
+  const db = getDb();
+  const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?').all(limit);
+  res.json({logs});
+});
+
+// ---------- Backups & Safe Restore ----------
+
+apiRouter.get('/backups', requireRole('admin'), (_req, res) => {
+  const db = getDb();
+  const backups = db.prepare('SELECT * FROM backups ORDER BY created_at DESC').all();
+  res.json({backups, backups_dir: BACKUPS_DIR});
+});
+
+apiRouter.post('/backups/create', requireRole('admin'), async (req: AuthedRequest, res) => {
+  try {
+    const b = await createFullBackup('manual', req.user!.username);
+    res.status(201).json({backup: b});
+  } catch (err) {
+    res.status(500).json({error: err instanceof Error ? err.message : 'فشل إنشاء النسخة الاحتياطية'});
+  }
+});
+
+apiRouter.get('/backups/:filename/download', requireRole('admin'), (req, res) => {
+  const file = resolveBackupFile(String(req.params.filename));
+  if (!file || !fs.existsSync(file)) {
+    res.status(404).json({error: 'ملف النسخة الاحتياطية غير موجود'});
+    return;
+  }
+  res.download(file, path.basename(file));
+});
+
+apiRouter.post('/backups/:filename/restore', requireRole('admin'), async (req: AuthedRequest, res) => {
+  const file = resolveBackupFile(String(req.params.filename));
+  if (!file || !fs.existsSync(file)) {
+    res.status(404).json({error: 'ملف النسخة الاحتياطية غير موجود'});
+    return;
+  }
+  try {
+    const result = await restoreFromBackupZip(file, req.user!.username);
+    res.json({ok: true, safety_backup: result.safetyBackupFilename});
+  } catch (err) {
+    res.status(500).json({error: err instanceof Error ? err.message : 'فشلت عملية الاستعادة'});
+  }
+});
+
+apiRouter.post('/backups/:filename/verify', requireRole('admin'), async (req, res) => {
+  try {
+    const report = await verifyBackupZip(String(req.params.filename));
+    res.json({report});
+  } catch (err) {
+    res.status(500).json({error: err instanceof Error ? err.message : 'فشل فحص سلامة النسخة'});
+  }
+});
+
+apiRouter.post('/backups/upload-restore', requireRole('admin'), uploadArchiveDisk.single('backup'), async (req: AuthedRequest, res) => {
+  if (!req.file) {
+    res.status(400).json({error: 'يرجى اختيار ملف النسخة الاحتياطية (.zip)'});
+    return;
+  }
+  try {
+    const result = await restoreFromBackupZip(req.file.path, req.user!.username);
+    res.json({ok: true, safety_backup: result.safetyBackupFilename});
+  } catch (err) {
+    res.status(500).json({error: err instanceof Error ? err.message : 'فشلت الاستعادة من الملف المرفوع'});
+  } finally {
+    safeUnlink(req.file.path);
+  }
+});
+
+// ---------- LAN Sync & Conflict Resolution ----------
+
+apiRouter.get('/sync/export', requireRole('admin', 'data_entry'), (req, res) => {
+  const since = typeof req.query.since === 'string' ? req.query.since : undefined;
+  const bundle = exportSyncBundle(since);
+  const stamp = new Date().toISOString().slice(0, 10);
+  const payload = JSON.stringify(bundle, null, 2);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Length', String(Buffer.byteLength(payload, 'utf8')));
+  res.setHeader('Content-Disposition', `attachment; filename="registry_${stamp}.sync.json"`);
+  res.send(payload);
+});
+
+apiRouter.get('/sync/export-full', requireRole('admin', 'data_entry'), async (req, res) => {
+  const since = typeof req.query.since === 'string' ? req.query.since : undefined;
+  let zipPath = '';
+  try {
+    const exported = await exportFullSyncZip(since);
+    zipPath = exported.zipPath;
+    const stat = fs.statSync(zipPath);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+    const stream = fs.createReadStream(zipPath);
+    stream.on('close', () => safeUnlink(zipPath));
+    stream.on('error', () => safeUnlink(zipPath));
+    stream.pipe(res);
+  } catch (err) {
+    safeUnlink(zipPath);
+    res.status(500).json({error: err instanceof Error ? err.message : 'فشل إنشاء حزمة المزامنة الكاملة'});
+  }
+});
+
+apiRouter.post('/sync/import', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const bundle = req.body as Partial<SyncBundle>;
+  if (!bundle || bundle.format !== 'unified-registry-sync-v1') {
+    res.status(400).json({error: 'صيغة ملف المزامنة غير صالحة'});
+    return;
+  }
+  const result = importSyncBundle(bundle, req.user!.username);
+  res.json({result});
+});
+
+apiRouter.post('/sync/import-full', requireRole('admin', 'data_entry'), uploadArchiveDisk.single('sync_zip'), (req: AuthedRequest, res) => {
+  if (!req.file) {
+    res.status(400).json({error: 'يرجى اختيار ملف المزامنة الكامل (.sync.zip)'});
+    return;
+  }
+  try {
+    const result = importFullSyncZip(req.file.path, req.user!.username);
+    res.json({result});
+  } catch (err) {
+    res.status(400).json({error: err instanceof Error ? err.message : 'ملف المزامنة الكامل غير صالح'});
+  } finally {
+    safeUnlink(req.file.path);
+  }
+});
+
+apiRouter.get('/sync/conflicts', (_req, res) => {
+  const db = getDb();
+  const rows = db.prepare('SELECT * FROM sync_conflicts ORDER BY status ASC, created_at DESC').all() as Array<Record<string, unknown>>;
+  res.json({
+    conflicts: rows.map((r) => ({
+      ...r,
+      server_record: parseJsonSafe(String(r.server_record_json || '{}'), {}),
+      incoming_record: parseJsonSafe(String(r.incoming_record_json || '{}'), {}),
+    })),
+  });
+});
+
+apiRouter.post('/sync/conflicts/:id/resolve', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const conflict = db.prepare('SELECT * FROM sync_conflicts WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!conflict) {
+    res.status(404).json({error: 'التعارض غير موجود'});
+    return;
+  }
+  const choice = String(req.body?.choice || ''); // 'keep_server' | 'accept_incoming' | 'custom_merge'
+  const mergedData = req.body?.merged_record as Record<string, unknown> | undefined;
+  const note = String(req.body?.note || '').trim();
+  const table = String(conflict.table_name);
+  const recordId = String(conflict.record_id);
+
+  if (!['persons', 'events', 'entities', 'attachments'].includes(table)) {
+    res.status(400).json({error: 'جدول غير صالح'});
+    return;
+  }
+
+  let winning: Record<string, unknown>;
+  if (choice === 'keep_server') {
+    winning = parseJsonSafe<Record<string, unknown>>(String(conflict.server_record_json), {});
+  } else if (choice === 'accept_incoming') {
+    winning = parseJsonSafe<Record<string, unknown>>(String(conflict.incoming_record_json), {});
+  } else if (choice === 'custom_merge' && mergedData) {
+    winning = mergedData;
+  } else {
+    res.status(400).json({error: 'يرجى اختيار إجراء حل التعارض'});
+    return;
+  }
+
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+  const existing = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(recordId) as Record<string, unknown> | undefined;
+  const nextVer = (Number(existing?.version || 1)) + 1;
+
+  if (table === 'persons') {
+    db.prepare(`
+      UPDATE persons
+      SET full_name_ar = ?, normalized_name_ar = ?, full_name_en = ?, normalized_name_en = ?,
+          passport_number = ?, normalized_passport = ?, nationality = ?, date_of_birth = ?,
+          gender = ?, passport_expiry = ?, notes = ?, updated_at = ?, device_name = ?, version = ?
+      WHERE id = ?
+    `).run(
+      String(winning.full_name_ar || ''),
+      normalizeArabic(String(winning.full_name_ar || '')),
+      String(winning.full_name_en || ''),
+      normalizeEnglish(String(winning.full_name_en || '')),
+      String(winning.passport_number || ''),
+      normalizePassport(String(winning.passport_number || '')),
+      String(winning.nationality || ''),
+      String(winning.date_of_birth || ''),
+      String(winning.gender || ''),
+      String(winning.passport_expiry || ''),
+      String(winning.notes || ''),
+      ts,
+      dev,
+      nextVer,
+      recordId
+    );
+  } else if (table === 'events') {
+    db.prepare(`
+      UPDATE events
+      SET event_type = ?, event_date = ?, reference_number = ?, normalized_reference = ?,
+          trip_name = ?, status = ?, description = ?, updated_at = ?, device_name = ?, version = ?
+      WHERE id = ?
+    `).run(
+      String(winning.event_type || ''),
+      String(winning.event_date || ''),
+      String(winning.reference_number || ''),
+      normalizeReference(String(winning.reference_number || '')),
+      String(winning.trip_name || ''),
+      String(winning.status || ''),
+      String(winning.description || ''),
+      ts,
+      dev,
+      nextVer,
+      recordId
+    );
+  } else if (table === 'entities') {
+    db.prepare(`
+      UPDATE entities SET name = ?, normalized_name = ?, entity_type = ?, contact_info = ?, notes = ?, updated_at = ?, device_name = ?, version = ?
+      WHERE id = ?
+    `).run(
+      String(winning.name || ''),
+      normalizeArabic(String(winning.name || '')),
+      String(winning.entity_type || ''),
+      String(winning.contact_info || ''),
+      String(winning.notes || ''),
+      ts,
+      dev,
+      nextVer,
+      recordId
+    );
+  }
+
+  db.prepare("UPDATE sync_conflicts SET status = 'resolved', resolution_note = ?, resolved_by = ?, updated_at = ? WHERE id = ?").run(
+    note || choice,
+    req.user!.username,
+    ts,
+    req.params.id
+  );
+
+  writeAuditLog(req.user!.id, req.user!.username, 'resolve_conflict', table, recordId, `حل تعارض تعديل باختيار: ${choice}`, {conflict_id: req.params.id, note}, dev);
+  res.json({ok: true});
+});
+
+// Download Arabic User Guide Markdown
+apiRouter.get('/guide/download', (_req, res) => {
+  const guidePath = path.resolve(process.cwd(), 'docs/USER_GUIDE_AR.md');
+  if (!fs.existsSync(guidePath)) {
+    res.status(404).json({error: 'ملف الدليل غير متاح'});
+    return;
+  }
+  res.download(guidePath, 'دليل_نظام_السجل_الموحد.md');
+});
+
+// ---------- Watch / Hot Folder Automation ----------
+
+apiRouter.get('/watch-folder/status', (_req, res) => {
+  res.json(getWatchFolderStatus());
+});
+
+apiRouter.put('/watch-folder/config', requireRole('admin'), (req: AuthedRequest, res) => {
+  try {
+    const updated = updateWatchFolderConfig({
+      enabled: req.body?.enabled,
+      folder_path: req.body?.folder_path,
+      poll_interval_sec: req.body?.poll_interval_sec,
+      auto_process: req.body?.auto_process,
+      default_sender_name: req.body?.default_sender_name,
+      default_entity_id: req.body?.default_entity_id,
+      default_entity_name: req.body?.default_entity_name,
+      is_legacy_import: req.body?.is_legacy_import,
+    });
+    writeAuditLog(
+      req.user!.id,
+      req.user!.username,
+      'update',
+      'system_settings',
+      'watch_folder_config',
+      `تحديث إعدادات مجلد المراقبة: ${updated.folder_path} (${updated.enabled ? 'مفعّل' : 'متوقف'})`,
+      {enabled: updated.enabled, poll_interval_sec: updated.poll_interval_sec, auto_process: updated.auto_process},
+      getDeviceNameFromReq(req)
+    );
+    res.json(getWatchFolderStatus());
+  } catch (err) {
+    res.status(400).json({error: err instanceof Error ? err.message : 'تعذر حفظ إعدادات مجلد المراقبة'});
+  }
+});
+
+apiRouter.post('/watch-folder/scan', requireRole('admin', 'data_entry'), (_req, res) => {
+  // Start background sequential scan immediately so HTTP returns without waiting on OCR
+  const before = getWatchFolderStatus();
+  if (!before.runtime.scanning && !before.runtime.paused) {
+    void scanWatchFolderNow();
+  }
+  res.json({
+    ok: true,
+    already_scanning: before.runtime.scanning,
+    paused: before.runtime.paused,
+    status: getWatchFolderStatus(),
+  });
+});
+
+apiRouter.post('/watch-folder/pause', requireRole('admin', 'data_entry'), (_req, res) => {
+  pauseWatchFolder();
+  res.json(getWatchFolderStatus());
+});
+
+apiRouter.post('/watch-folder/resume', requireRole('admin', 'data_entry'), (_req, res) => {
+  resumeWatchFolder();
+  res.json(getWatchFolderStatus());
+});
+
+apiRouter.post('/watch-folder/retry-failed', requireRole('admin', 'data_entry'), (_req, res) => {
+  const cleared = retryFailedWatchItems();
+  void scanWatchFolderNow();
+  res.json({ok: true, cleared, status: getWatchFolderStatus()});
+});
+
+// ---------- Operational Sections (Auto-routed views over central events) ----------
+
+const SECTION_DEFINITIONS: Array<{
+  id: string;
+  category: string;
+  keywords: string[];
+}> = [
+  {id: 'sec_marriage', category: 'طلبات الزواج', keywords: ['زواج', 'زوج', 'marriage', 'spouse', 'wedding']},
+  {id: 'sec_yemeni_visas', category: 'تأشيرات اليمنيين', keywords: ['تاشيرات اليمنيين', 'تاشيره يمني', 'يمنيين', 'يمني', 'yemeni visa', 'yemen visa']},
+  {id: 'sec_visas', category: 'التأشيرات', keywords: ['تاشيره', 'تأشيرة', 'فيزا', 'سمه دخول', 'visa']},
+  {id: 'sec_residencies', category: 'الإقامات', keywords: ['اقامه', 'إقامة', 'مقيم', 'كفيل', 'residency', 'residence', 'iqama']},
+  {id: 'sec_passports', category: 'الجوازات والوثائق', keywords: ['جواز', 'وثيقه سفر', 'مستند سفر', 'passport', 'mrz']},
+  {id: 'sec_violations', category: 'المخالفات والترحيل والبلاغات', keywords: ['مخالفه', 'ترحيل', 'ابعاد', 'بلاغ', 'منع', 'تعميم', 'ضبط', 'محضر', 'تحري', 'محتجز', 'deport', 'violation']},
+  {id: 'sec_transport', category: 'مكاتب النقل', keywords: ['مكتب نقل', 'مكاتب النقل', 'شركه نقل', 'نقل بري', 'باص', 'حافله', 'سفريات', 'مباينه', 'transport', 'bus']},
+  {id: 'sec_ports', category: 'حركة المنافذ والرحلات', keywords: ['رحله', 'مطار', 'منفذ', 'وصول', 'مغادره', 'ركاب', 'مسافر', 'flight', 'airport', 'port']},
+];
+
+function matchEventToSectionId(ev: {event_type: string; description: string; trip_name: string; nationality: string}): string | null {
+  const exactType = (ev.event_type || '').trim();
+  const haystackNorm = normalizeArabic(`${ev.event_type || ''} ${ev.description || ''} ${ev.trip_name || ''}`);
+  const haystackLow = `${ev.event_type || ''} ${ev.description || ''} ${ev.trip_name || ''}`.toLowerCase();
+  const natNorm = normalizeArabic(ev.nationality || '');
+  const natLow = (ev.nationality || '').toLowerCase();
+
+  // Check Yemeni visas specifically before generic visas (including exact 'التأشيرات' category)
+  const isVisa =
+    exactType === 'التأشيرات' ||
+    exactType === 'تأشيرات اليمنيين' ||
+    haystackNorm.includes('تاشير') ||
+    haystackNorm.includes('فيزا') ||
+    haystackNorm.includes('موشر') ||
+    haystackLow.includes('visa');
+  const isYemeni =
+    exactType === 'تأشيرات اليمنيين' ||
+    natNorm.includes('يمن') ||
+    natLow.includes('yem') ||
+    haystackNorm.includes('يمن') ||
+    haystackLow.includes('yemen');
+  if (isVisa && isYemeni) return 'sec_yemeni_visas';
+
+  const exactMatch = SECTION_DEFINITIONS.find((s) => s.category === exactType);
+  if (exactMatch) return exactMatch.id;
+
+  for (const sec of SECTION_DEFINITIONS) {
+    if (sec.id === 'sec_yemeni_visas') continue;
+    for (const kw of sec.keywords) {
+      if (haystackNorm.includes(normalizeArabic(kw)) || haystackLow.includes(kw.toLowerCase())) {
+        return sec.id;
+      }
+    }
+  }
+  return null;
+}
+
+apiRouter.get('/sections/counts', (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(`
+      SELECT e.event_type, e.description, e.trip_name, COALESCE(p.nationality, '') as nationality
+      FROM events e
+      LEFT JOIN persons p ON p.id = e.person_id
+    `)
+    .all() as Array<{event_type: string; description: string; trip_name: string; nationality: string}>;
+
+  const counts: Record<string, number> = {};
+  for (const s of SECTION_DEFINITIONS) counts[s.id] = 0;
+  for (const r of rows) {
+    const matched = matchEventToSectionId(r);
+    if (matched) counts[matched] = (counts[matched] || 0) + 1;
+  }
+  res.json({counts});
+});
+
+apiRouter.get('/sections/:key', (req, res) => {
+  const secKey = String(req.params.key || '').trim();
+  const def = SECTION_DEFINITIONS.find((s) => s.id === secKey);
+  if (!def) {
+    res.status(404).json({error: 'القسم غير موجود'});
+    return;
+  }
+  const db = getDb();
+  const qNorm = normalizeArabic(String(req.query.q || ''));
+  const qLow = String(req.query.q || '').trim().toLowerCase();
+  const statusFilter = String(req.query.status || '').trim();
+
+  const allRows = db
+    .prepare(`
+      SELECT e.*,
+        p.full_name_ar as person_name_ar,
+        p.full_name_en as person_name_en,
+        p.passport_number as passport_number,
+        COALESCE(p.nationality, '') as nationality,
+        en.name as entity_name
+      FROM events e
+      LEFT JOIN persons p ON p.id = e.person_id
+      LEFT JOIN entities en ON en.id = e.entity_id
+      ORDER BY e.event_date DESC, e.created_at DESC
+    `)
+    .all() as Array<Record<string, unknown>>;
+
+  const filtered = allRows.filter((row) => {
+    const secId = matchEventToSectionId({
+      event_type: String(row.event_type || ''),
+      description: String(row.description || ''),
+      trip_name: String(row.trip_name || ''),
+      nationality: String(row.nationality || ''),
+    });
+    if (secId !== def.id) return false;
+    if (statusFilter && String(row.status || '') !== statusFilter) return false;
+    if (qNorm || qLow) {
+      const hay = `${row.person_name_ar || ''} ${row.person_name_en || ''} ${row.passport_number || ''} ${row.nationality || ''} ${row.entity_name || ''} ${row.reference_number || ''} ${row.description || ''} ${row.trip_name || ''}`;
+      if (!normalizeArabic(hay).includes(qNorm) && !hay.toLowerCase().includes(qLow)) return false;
+    }
+    return true;
+  });
+
+  res.json({
+    section: def,
+    items: filtered.map((r) => ({
+      ...r,
+      raw_source_ids: parseJsonSafe<string[]>(String(r.raw_source_ids_json || '[]'), []),
+    })),
+  });
+});

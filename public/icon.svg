@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="96" fill="#16243E"/>
+  <rect x="64" y="64" width="384" height="384" rx="56" fill="none" stroke="#F7F4EE" stroke-width="10" opacity="0.25"/>
+  <!-- Archival dossier book motif -->
+  <path d="M138 148h236a18 18 0 0 1 18 18v192a18 18 0 0 1-18 18H138a18 18 0 0 1-18-18V166a18 18 0 0 1 18-18z" fill="#F7F4EE"/>
+  <rect x="156" y="182" width="112" height="16" rx="8" fill="#16243E"/>
+  <rect x="156" y="218" width="200" height="10" rx="5" fill="#525B6B" opacity="0.55"/>
+  <rect x="156" y="246" width="176" height="10" rx="5" fill="#525B6B" opacity="0.55"/>
+  <rect x="156" y="274" width="192" height="10" rx="5" fill="#525B6B" opacity="0.55"/>
+  <circle cx="330" cy="322" r="24" fill="#166534"/>
+  <path d="M319 322l7 7 15-15" fill="none" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M180 120h152a14 14 0 0 1 14 14v14H166v-14a14 14 0 0 1 14-14z" fill="#C9C0AF"/>
+</svg>

@@ -1,0 +1,6 @@
+{
+  "name": "نظام السجل الموحد",
+  "description": "نظام محلي متكامل لإدارة ملفات الأشخاص والأحداث والمستندات والوارد الخام والتعرف الضوئي OCR وMRZ والمزامنة عبر الشبكة المحلية دون إنترنت.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

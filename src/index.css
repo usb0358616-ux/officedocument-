@@ -1,0 +1,123 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans Arabic", "Segoe UI", Tahoma, Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-paper: #F7F4EE;
+  --color-paper-subtle: #EFEAE0;
+  --color-surface: #FFFFFF;
+  --color-border-hair: #E3DDD1;
+  --color-border-strong: #C9C0AF;
+  --color-ink: #16243E;
+  --color-ink-hover: #0F1A2E;
+  --color-ink-muted: #525B6B;
+  --color-ink-soft: #6F7785;
+
+  --color-review-new: #166534;
+  --color-review-new-bg: #ECFDF3;
+  --color-review-new-border: #BBF7D0;
+
+  --color-review-existing: #92400E;
+  --color-review-existing-bg: #FFFBEB;
+  --color-review-existing-border: #FDE68A;
+
+  --color-review-decision: #9A3412;
+  --color-review-decision-bg: #FFF7ED;
+  --color-review-decision-border: #FED7AA;
+
+  --color-review-error: #991B1B;
+  --color-review-error-bg: #FEF2F2;
+  --color-review-error-border: #FECACA;
+}
+
+@layer base {
+  html {
+    direction: rtl;
+    font-family: var(--font-sans);
+    background-color: var(--color-paper);
+    color: var(--color-ink);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--color-paper);
+    color: var(--color-ink);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mrz-text {
+    font-family: var(--font-mono);
+    letter-spacing: 0.08em;
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+
+  .ltr-inline {
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+
+  :focus-visible {
+    outline: 2px solid #16243E;
+    outline-offset: 2px;
+  }
+}
+
+@media print {
+  body {
+    background: #FFFFFF !important;
+    color: #000000 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .print-page {
+    box-shadow: none !important;
+    border: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: 100% !important;
+  }
+  @page {
+    size: A4 portrait;
+    margin: 14mm;
+  }
+}
+
+.print-only {
+  display: none;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #C9C0AF;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #A89E8B;
+}
+
+@keyframes progress-indeterminate {
+  0% {
+    transform: translateX(100%);
+  }
+  100% {
+    transform: translateX(-250%);
+  }
+}
