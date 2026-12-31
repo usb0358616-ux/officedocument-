@@ -175,16 +175,32 @@ export function RawVaultView({user, onOpenReview}: RawVaultViewProps) {
                 يُحفظ كل ملف أولاً كما هو داخل مجلد <span className="font-mono ltr-inline">YYYY/MM/DD</span> ببصمة SHA-256 غير قابلة للتعديل أو الحذف قبل بدء أي معالجة.
               </p>
             </div>
-            <label className="flex items-center gap-2 text-xs font-medium text-[#16243E] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={isLegacyImport}
-                onChange={(e) => setIsLegacyImport(e.target.checked)}
-                className="rounded border-[#C9C0AF]"
-              />
-              <Database className="w-3.5 h-3.5 text-[#525B6B]" />
-              <span>دفعة نقل بيانات قديمة</span>
-            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() =>
+                  void downloadFileWithProgress('/api/import/template.xlsx', {
+                    label: 'تحميل قالب Excel الموحد',
+                    filename: 'قالب_الاستيراد_الموحد.xlsx',
+                    kind: 'download',
+                  }).catch((err) => setError(err instanceof Error ? err.message : 'تعذر تحميل القالب'))
+                }
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#16243E] bg-white px-3 py-1.5 text-xs font-medium text-[#16243E] hover:bg-[#EFEAE0] cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>تحميل قالب Excel موحد</span>
+              </button>
+              <label className="flex items-center gap-2 text-xs font-medium text-[#16243E] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={isLegacyImport}
+                  onChange={(e) => setIsLegacyImport(e.target.checked)}
+                  className="rounded border-[#C9C0AF]"
+                />
+                <Database className="w-3.5 h-3.5 text-[#525B6B]" />
+                <span>دفعة نقل بيانات قديمة</span>
+              </label>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

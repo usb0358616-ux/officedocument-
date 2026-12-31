@@ -23,6 +23,7 @@ import {
   Plane,
   Bus,
   Globe2,
+  Lock,
 } from 'lucide-react';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 import {TransferTray} from './TransferTray.tsx';
@@ -34,6 +35,7 @@ interface ShellLayoutProps {
   activeView: AppView;
   onNavigate: (view: AppView) => void;
   onLogout: () => void;
+  onLock?: () => void;
   isOnline: boolean;
   offlineQueueCount: number;
   onFlushQueue: () => void;
@@ -80,6 +82,7 @@ export function ShellLayout({
   activeView,
   onNavigate,
   onLogout,
+  onLock,
   isOnline,
   offlineQueueCount,
   onFlushQueue,
@@ -196,14 +199,27 @@ export function ShellLayout({
               <span>{formatRoleLabel(user.role)}</span>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onLogout}
-            className="w-full flex items-center justify-center gap-2 rounded-md border border-[#E3DDD1] bg-[#F7F4EE] px-3 py-2 text-xs font-medium text-[#16243E] hover:bg-[#EFEAE0] transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>تسجيل الخروج</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {onLock && (
+              <button
+                type="button"
+                onClick={onLock}
+                className="flex-1 flex items-center justify-center gap-1.5 rounded-md border border-[#E3DDD1] bg-white px-2.5 py-2 text-xs font-medium text-[#16243E] hover:bg-[#F7F4EE] transition-colors whitespace-nowrap cursor-pointer"
+                title="قفل الشاشة فوراً"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>قفل</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onLogout}
+              className="flex-1 flex items-center justify-center gap-1.5 rounded-md border border-[#E3DDD1] bg-[#F7F4EE] px-2.5 py-2 text-xs font-medium text-[#16243E] hover:bg-[#EFEAE0] transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>خروج</span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -343,6 +359,17 @@ export function ShellLayout({
               </button>
             )}
             <PWAInstallButton />
+            {onLock && (
+              <button
+                type="button"
+                onClick={onLock}
+                className="p-1.5 rounded-md border border-[#E3DDD1] bg-white text-[#525B6B] hover:text-[#16243E] hover:bg-[#F7F4EE] cursor-pointer"
+                title="قفل الجلسة يدوياً"
+                aria-label="قفل الجلسة"
+              >
+                <Lock className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => handleNav('camera')}

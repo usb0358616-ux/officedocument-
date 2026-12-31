@@ -11,6 +11,7 @@ import {
   FileCheck2,
   ArrowRight,
   Sliders,
+  Table2,
 } from 'lucide-react';
 import {apiRequest, buildAuthedFileUrl} from '../lib/api.ts';
 import {
@@ -79,6 +80,14 @@ export function ReviewAndOcrView({
   const [targetCategory, setTargetCategory] = useState('');
   const [showProcessedInList, setShowProcessedInList] = useState(false);
 
+  // Manual spreadsheet column mapping state
+  const [showColMap, setShowColMap] = useState(false);
+  const [colLoading, setColLoading] = useState(false);
+  const [colApplying, setColApplying] = useState(false);
+  const [sheetColumns, setSheetColumns] = useState<string[]>([]);
+  const [sheetSamples, setSheetSamples] = useState<Array<Record<string, string>>>([]);
+  const [colMapping, setColMapping] = useState<Record<string, string>>({});
+
   const canEdit = user.role === 'admin' || user.role === 'data_entry';
 
   const loadList = async () => {
@@ -106,6 +115,10 @@ export function ReviewAndOcrView({
     setNotice(null);
     setSelectedWordIdx(null);
     setPrepOpts(DEFAULT_PREPROCESS);
+    setShowColMap(false);
+    setSheetColumns([]);
+    setSheetSamples([]);
+    setColMapping({});
     apiRequest<{item: RawItem}>(`/api/raw-items/${rawItemId}`)
       .then((res) => {
         setItem(res.item);
@@ -338,6 +351,56 @@ export function ReviewAndOcrView({
       setOcrRunning(false);
       setOcrProgress('');
       setOcrPercent(null);
+    }
+  };
+
+  const toggleColumnMapping = async () => {
+    if (!item) return;
+    const next = !showColMap;
+    setShowColMap(next);
+    if (next && sheetColumns.length === 0) {
+      setColLoading(true);
+      try {
+        const res = await apiRequest<{columns: string[]; sample_rows: Array<Record<string, string>>}>(
+          `/api/raw-items/${item.id}/columns`
+        );
+        setSheetColumns(res.columns || []);
+        setSheetSamples(res.sample_rows || []);
+      } catch (err) {
+        setNotice({type: 'err', text: err instanceof Error ? err.message : 'تعذر قراءة أعمدة الملف'});
+      } finally {
+        setColLoading(false);
+      }
+    }
+  };
+
+  const applyManualColumnMapping = async () => {
+    if (!item) return;
+    const hasAny = Object.values(colMapping).some((v) => Boolean(v));
+    if (!hasAny) {
+      setNotice({type: 'err', text: 'اختر عموداً واحداً على الأقل قبل إعادة المطابقة.'});
+      return;
+    }
+    setColApplying(true);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{draft: ReviewDraft}>(`/api/raw-items/${item.id}/reprocess-with-mapping`, {
+        method: 'POST',
+        body: JSON.stringify({mapping: colMapping}),
+      });
+      setDraft(res.draft);
+      setRows(res.draft.rows || []);
+      if (res.draft.suggested_category?.category) {
+        setTargetCategory(res.draft.suggested_category.category);
+      }
+      setNotice({
+        type: 'ok',
+        text: `تمت إعادة مطابقة الأعمدة يدوياً واستخراج ${res.draft.rows?.length || 0} صف بنجاح.`,
+      });
+    } catch (err) {
+      setNotice({type: 'err', text: err instanceof Error ? err.message : 'فشلت إعادة مطابقة الأعمدة'});
+    } finally {
+      setColApplying(false);
     }
   };
 
@@ -803,9 +866,88 @@ export function ReviewAndOcrView({
                       : 'ملف نصي'}
             </span>
           </div>
-          <span className="font-mono text-[11px] bg-white/80 border border-[#BBF7D0] rounded px-2 py-0.5">
-            OCR: غير مطلوب
-          </span>
+          <div className="flex items-center gap-2">
+            {canEdit && (draft.source_kind === 'excel' || draft.source_kind === 'csv') && (
+              <button
+                type="button"
+                onClick={() => void toggleColumnMapping()}
+                className="inline-flex items-center gap-1.5 rounded border border-[#166534] bg-white px-2.5 py-1 text-[11px] font-medium text-[#166534] hover:bg-[#DCFCE7] cursor-pointer"
+              >
+                <Table2 className="w-3.5 h-3.5" />
+                <span>{showColMap ? 'إخفاء مطابقة الأعمدة' : 'مطابقة الأعمدة يدوياً'}</span>
+              </button>
+            )}
+            <span className="font-mono text-[11px] bg-white/80 border border-[#BBF7D0] rounded px-2 py-0.5">
+              OCR: غير مطلوب
+            </span>
+          </div>
+        </section>
+      )}
+
+      {/* Manual Column Mapping Panel (Excel / CSV only) */}
+      {showColMap && draft && (draft.source_kind === 'excel' || draft.source_kind === 'csv') && (
+        <section className="rounded-lg border border-[#C9C0AF] bg-[#FAF8F4] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-bold text-[#16243E]">مطابقة أعمدة الملف يدوياً</h3>
+              <p className="text-[11px] text-[#525B6B] mt-0.5">
+                اختر العمود المقابل لكل حقل في حال كانت عناوين الجدول غير قياسية، ثم اضغط «إعادة الاستخراج بالمطابقة اليدوية».
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={colApplying || colLoading}
+              onClick={() => void applyManualColumnMapping()}
+              className="rounded-md bg-[#16243E] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#0F1A2E] disabled:opacity-60 cursor-pointer"
+            >
+              {colApplying ? 'جارٍ إعادة الاستخراج...' : 'إعادة الاستخراج بالمطابقة اليدوية'}
+            </button>
+          </div>
+          {colLoading ? (
+            <div className="py-4 text-center text-xs text-[#525B6B]">جارٍ قراءة أعمدة الجدول...</div>
+          ) : sheetColumns.length === 0 ? (
+            <div className="py-4 text-center text-xs text-[#6F7785]">لم يتم العثور على أعمدة واضحة في الورقة الأولى.</div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {([
+                ['full_name_ar', 'الاسم العربي'],
+                ['full_name_en', 'الاسم الإنجليزي'],
+                ['passport_number', 'رقم الجواز'],
+                ['nationality', 'الجنسية'],
+                ['date_of_birth', 'تاريخ الميلاد'],
+                ['gender', 'الجنس'],
+                ['passport_expiry', 'انتهاء الجواز'],
+                ['entity_name', 'الجهة'],
+                ['event_type', 'نوع الحدث'],
+                ['event_date', 'تاريخ الحدث'],
+                ['reference_number', 'المرجع / المحضر'],
+                ['trip_name', 'الرحلة / الكشف'],
+                ['status', 'الحالة / النتيجة'],
+                ['description', 'الوصف / ملاحظات'],
+              ] as Array<[string, string]>).map(([fieldKey, label]) => {
+                const chosen = colMapping[fieldKey] || '';
+                const sampleVal = chosen && sheetSamples[0] ? sheetSamples[0][chosen] : '';
+                return (
+                  <div key={fieldKey} className="rounded border border-[#E3DDD1] bg-white p-2.5 space-y-1">
+                    <label className="block text-[11px] font-semibold text-[#16243E]">{label}</label>
+                    <select
+                      value={chosen}
+                      onChange={(e) => setColMapping((prev) => ({...prev, [fieldKey]: e.target.value}))}
+                      className="w-full rounded border border-[#C9C0AF] px-2 py-1 text-xs bg-white"
+                    >
+                      <option value="">— تجاهل —</option>
+                      {sheetColumns.map((col) => (
+                        <option key={col} value={col}>{col}</option>
+                      ))}
+                    </select>
+                    {sampleVal && (
+                      <div className="text-[10px] text-[#6F7785] truncate">مثال: {sampleVal}</div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 

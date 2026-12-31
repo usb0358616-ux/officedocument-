@@ -1,6 +1,7 @@
 import React, {useCallback, useEffect, useState} from 'react';
 import {Search, Plus, RefreshCw, FileText, User, X, Save} from 'lucide-react';
 import {apiRequest} from '../lib/api.ts';
+import {formatDualDate} from '../lib/dateHijri.ts';
 import {PaginationBar} from './PaginationBar.tsx';
 import type {AuthUser, Entity, Person, SectionDef} from '../types.ts';
 
@@ -256,8 +257,13 @@ export function SectionView({section, user, onOpenPerson, onOpenRawReview, onDat
                     </td>
                     <td className="px-4 py-3 text-[#525B6B]">{row.entity_name || '—'}</td>
                     <td className="px-4 py-3 whitespace-nowrap">
-                      <div className="font-mono tabular-nums text-[#16243E]">{row.event_date || '—'}</div>
-                      <div className="text-[11px] font-mono text-[#6F7785]">{row.reference_number || '—'}</div>
+                      <div className="font-mono tabular-nums text-[#16243E]">{formatDualDate(row.event_date).gregorian}</div>
+                      {formatDualDate(row.event_date).hijri && (
+                        <div className="text-[11px] text-[#6F7785]">{formatDualDate(row.event_date).hijri}</div>
+                      )}
+                      {row.reference_number && (
+                        <div className="text-[10px] font-mono text-[#6F7785]">{row.reference_number}</div>
+                      )}
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
                       <span className="inline-flex px-2 py-0.5 rounded border border-[#E3DDD1] bg-[#F7F4EE] text-[#16243E] text-[11px] font-medium">

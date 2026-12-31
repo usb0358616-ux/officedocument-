@@ -20,14 +20,33 @@ export interface Person {
   date_of_birth: string;
   gender: string;
   passport_expiry: string;
+  place_of_birth?: string;
+  occupation?: string;
+  phone?: string;
   notes: string;
   raw_source_ids_json: string;
   events_count?: number;
   last_event_date?: string;
+  deleted_at?: string | null;
   created_at: string;
   updated_at: string;
   device_name: string;
   version: number;
+}
+
+export interface PersonDocument {
+  id: string;
+  person_id: string;
+  doc_type: string;
+  doc_number: string;
+  issuing_authority: string;
+  issue_date: string;
+  expiry_date: string;
+  notes: string;
+  raw_item_id?: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at?: string | null;
 }
 
 export interface Entity {

@@ -35,6 +35,9 @@ export function RecordsManagerView({user, onOpenPerson}: RecordsManagerViewProps
     date_of_birth: '',
     gender: '',
     passport_expiry: '',
+    place_of_birth: '',
+    occupation: '',
+    phone: '',
     notes: '',
   });
   const [duplicateAlert, setDuplicateAlert] = useState<{msg: string; isLookalike?: boolean} | null>(null);
@@ -101,7 +104,7 @@ export function RecordsManagerView({user, onOpenPerson}: RecordsManagerViewProps
   const openNewPerson = () => {
     setEditingPerson(null);
     setDuplicateAlert(null);
-    setPersonForm({full_name_ar: '', full_name_en: '', passport_number: '', nationality: '', date_of_birth: '', gender: '', passport_expiry: '', notes: ''});
+    setPersonForm({full_name_ar: '', full_name_en: '', passport_number: '', nationality: '', date_of_birth: '', gender: '', passport_expiry: '', place_of_birth: '', occupation: '', phone: '', notes: ''});
     setShowPersonForm(true);
   };
 
@@ -116,6 +119,9 @@ export function RecordsManagerView({user, onOpenPerson}: RecordsManagerViewProps
       date_of_birth: p.date_of_birth,
       gender: p.gender,
       passport_expiry: p.passport_expiry,
+      place_of_birth: p.place_of_birth || '',
+      occupation: p.occupation || '',
+      phone: p.phone || '',
       notes: p.notes,
     });
     setShowPersonForm(true);
@@ -766,6 +772,18 @@ export function RecordsManagerView({user, onOpenPerson}: RecordsManagerViewProps
                     <option value="ذكر">ذكر</option>
                     <option value="أنثى">أنثى</option>
                   </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#16243E] mb-1">محل الميلاد</label>
+                  <input type="text" value={personForm.place_of_birth} onChange={(e) => setPersonForm({...personForm, place_of_birth: e.target.value})} className="w-full rounded-md border border-[#C9C0AF] px-3 py-2 text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#16243E] mb-1">المهنة</label>
+                  <input type="text" value={personForm.occupation} onChange={(e) => setPersonForm({...personForm, occupation: e.target.value})} className="w-full rounded-md border border-[#C9C0AF] px-3 py-2 text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#16243E] mb-1">رقم الهاتف</label>
+                  <input type="text" dir="ltr" value={personForm.phone} onChange={(e) => setPersonForm({...personForm, phone: e.target.value})} className="w-full rounded-md border border-[#C9C0AF] px-3 py-2 text-sm font-mono text-left" />
                 </div>
               </div>
               <div>

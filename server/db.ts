@@ -280,6 +280,28 @@ function initSchema(db: DatabaseSync): void {
 
     CREATE INDEX IF NOT EXISTS idx_watch_sha256 ON watch_folder_files(sha256_hash);
     CREATE INDEX IF NOT EXISTS idx_watch_status ON watch_folder_files(status);
+
+    CREATE TABLE IF NOT EXISTS documents (
+      id TEXT PRIMARY KEY,
+      person_id TEXT NOT NULL,
+      doc_type TEXT NOT NULL DEFAULT 'جواز',
+      doc_number TEXT NOT NULL DEFAULT '',
+      normalized_doc_number TEXT NOT NULL DEFAULT '',
+      issuing_authority TEXT NOT NULL DEFAULT '',
+      issue_date TEXT NOT NULL DEFAULT '',
+      expiry_date TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      raw_item_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      device_name TEXT NOT NULL,
+      version INTEGER NOT NULL DEFAULT 1,
+      deleted_at TEXT DEFAULT NULL,
+      FOREIGN KEY (person_id) REFERENCES persons(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_documents_person ON documents(person_id);
+    CREATE INDEX IF NOT EXISTS idx_documents_number ON documents(normalized_doc_number);
   `);
 
   // Safe forward migration for existing DBs created before sha256_hash column
@@ -287,6 +309,20 @@ function initSchema(db: DatabaseSync): void {
   if (!backupCols.some((c) => c.name === 'sha256_hash')) {
     db.exec("ALTER TABLE backups ADD COLUMN sha256_hash TEXT NOT NULL DEFAULT ''");
   }
+
+  // Safe forward migrations for Batch 2: extra person fields + soft-delete recycle bin
+  const personCols = db.prepare('PRAGMA table_info(persons)').all() as Array<{name: string}>;
+  const pNames = new Set(personCols.map((c) => c.name));
+  if (!pNames.has('place_of_birth')) db.exec("ALTER TABLE persons ADD COLUMN place_of_birth TEXT NOT NULL DEFAULT ''");
+  if (!pNames.has('occupation')) db.exec("ALTER TABLE persons ADD COLUMN occupation TEXT NOT NULL DEFAULT ''");
+  if (!pNames.has('phone')) db.exec("ALTER TABLE persons ADD COLUMN phone TEXT NOT NULL DEFAULT ''");
+  if (!pNames.has('deleted_at')) db.exec('ALTER TABLE persons ADD COLUMN deleted_at TEXT DEFAULT NULL');
+  if (!pNames.has('deleted_by')) db.exec("ALTER TABLE persons ADD COLUMN deleted_by TEXT NOT NULL DEFAULT ''");
+
+  const eventCols = db.prepare('PRAGMA table_info(events)').all() as Array<{name: string}>;
+  const eNames = new Set(eventCols.map((c) => c.name));
+  if (!eNames.has('deleted_at')) db.exec('ALTER TABLE events ADD COLUMN deleted_at TEXT DEFAULT NULL');
+  if (!eNames.has('deleted_by')) db.exec("ALTER TABLE events ADD COLUMN deleted_by TEXT NOT NULL DEFAULT ''");
 }
 
 function seedNameDictionary(db: DatabaseSync): void {

@@ -9,6 +9,7 @@ import {
   ArrowLeft,
 } from 'lucide-react';
 import {apiRequest} from '../lib/api.ts';
+import {formatDualDate} from '../lib/dateHijri.ts';
 import {formatDateTimeAr, formatFileSize, formatRawStatus, type AppView, type AuthUser} from '../types.ts';
 
 interface StatsResponse {
@@ -21,8 +22,17 @@ interface StatsResponse {
     raw_pending: number;
     raw_processed: number;
     pending_conflicts: number;
+    expired_docs?: number;
+    expiring_soon_docs?: number;
+    pending_held_events?: number;
   };
   last_backup: {filename: string; created_at: string; file_size: number; backup_type: string} | null;
+  backup_status?: {
+    last_backup_at: string | null;
+    days_since_backup: number | null;
+    overdue_7_days: boolean;
+    total_backups: number;
+  };
   recent_raw: Array<{
     id: string;
     original_filename: string;
@@ -191,6 +201,47 @@ export function DashboardView({
         </div>
       )}
 
+      {/* Expiry alert (expired or expiring within 30 days) */}
+      {((stats.counts.expired_docs || 0) > 0 || (stats.counts.expiring_soon_docs || 0) > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-sm text-[#991B1B]">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              تنبيه انتهاء الوثائق: <strong className="font-mono tabular-nums">{stats.counts.expired_docs || 0}</strong> منتهية، و{' '}
+              <strong className="font-mono tabular-nums">{stats.counts.expiring_soon_docs || 0}</strong> تنتهي خلال 30 يوماً.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('reports')}
+            className="text-xs font-semibold underline hover:text-[#7F1D1D] whitespace-nowrap cursor-pointer"
+          >
+            فتح كشف المنتهية
+          </button>
+        </div>
+      )}
+
+      {/* Backup overdue alert (>7 days or none) */}
+      {user.role === 'admin' && stats.backup_status?.overdue_7_days && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 text-sm text-[#92400E]">
+          <div className="flex items-center gap-2">
+            <HardDrive className="w-4 h-4 shrink-0" />
+            <span>
+              {stats.backup_status.days_since_backup === null
+                ? 'لم تُنشأ أي نسخة احتياطية لقاعدة البيانات والخزنة الخام حتى الآن.'
+                : `مضى ${stats.backup_status.days_since_backup} يوم منذ آخر نسخة احتياطية — يُنصح بإنشاء نسخة جديدة الآن.`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('admin')}
+            className="text-xs font-semibold underline hover:text-[#78350F] whitespace-nowrap cursor-pointer"
+          >
+            إنشاء نسخة احتياطية
+          </button>
+        </div>
+      )}
+
       {/* Primary KPI row */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {metricCards.map((m) => (
@@ -306,8 +357,11 @@ export function DashboardView({
                       )}
                     </div>
                   </div>
-                  <div className="text-xs font-mono tabular-nums text-[#525B6B] whitespace-nowrap shrink-0">
-                    {ev.event_date}
+                  <div className="text-left shrink-0 whitespace-nowrap">
+                    <div className="text-xs font-mono tabular-nums text-[#525B6B]">{formatDualDate(ev.event_date).gregorian}</div>
+                    {formatDualDate(ev.event_date).hijri && (
+                      <div className="text-[10px] text-[#6F7785]">{formatDualDate(ev.event_date).hijri}</div>
+                    )}
                   </div>
                 </button>
               ))}

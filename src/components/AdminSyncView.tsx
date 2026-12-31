@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   ShieldCheck,
   Trash2,
+  RotateCcw,
   Edit2,
   X,
   Package,
@@ -46,7 +47,7 @@ interface AdminSyncViewProps {
   onConflictsUpdated: () => void;
 }
 
-type AdminTab = 'conflicts' | 'sync' | 'backups' | 'users' | 'audit' | 'dictionary';
+type AdminTab = 'conflicts' | 'sync' | 'backups' | 'users' | 'audit' | 'dictionary' | 'trash';
 
 const FIELD_LABELS: Record<string, string> = {
   full_name_ar: 'الاسم العربي',
@@ -102,6 +103,8 @@ export function AdminSyncView({user, onConflictsUpdated}: AdminSyncViewProps) {
   const [editUserForm, setEditUserForm] = useState({full_name: '', role: 'data_entry' as UserRole, is_active: true, password: ''});
 
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [trashPersons, setTrashPersons] = useState<Array<{id: string; full_name_ar: string; full_name_en: string; passport_number: string; nationality: string; deleted_at: string; deleted_by: string}>>([]);
+  const [trashEvents, setTrashEvents] = useState<Array<{id: string; event_type: string; event_date: string; reference_number: string; status: string; full_name_ar: string; full_name_en: string; deleted_at: string; deleted_by: string}>>([]);
   const [netInfo, setNetInfo] = useState<{
     preferred_url: string;
     https_enabled?: boolean;
@@ -144,14 +147,17 @@ export function AdminSyncView({user, onConflictsUpdated}: AdminSyncViewProps) {
       setLearnedRules(dRes.rules);
 
       if (isAdmin) {
-        const [bRes, uRes, aRes] = await Promise.all([
+        const [bRes, uRes, aRes, tRes] = await Promise.all([
           apiRequest<{backups: BackupEntry[]}>('/api/backups'),
           apiRequest<{users: AuthUser[]}>('/api/users'),
           apiRequest<{logs: AuditLog[]}>('/api/audit-logs'),
+          apiRequest<{persons: typeof trashPersons; events: typeof trashEvents}>('/api/trash'),
         ]);
         setBackups(bRes.backups);
         setUsers(uRes.users);
         setAuditLogs(aRes.logs);
+        setTrashPersons(tRes.persons || []);
+        setTrashEvents(tRes.events || []);
       }
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'تعذر تحميل إعدادات النظام');
@@ -483,6 +489,20 @@ export function AdminSyncView({user, onConflictsUpdated}: AdminSyncViewProps) {
     }
   };
 
+  const handleRestoreTrash = async (table: 'persons' | 'events', id: string) => {
+    try {
+      await apiRequest('/api/trash/restore', {
+        method: 'POST',
+        body: JSON.stringify({table, id}),
+      });
+      flash('ok', table === 'persons' ? 'تم استرجاع ملف الشخص بنجاح.' : 'تم استرجاع الحدث بنجاح.');
+      await loadData();
+      onConflictsUpdated();
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'تعذر استرجاع السجل');
+    }
+  };
+
   const pendingConflicts = conflicts.filter((c) => c.status === 'pending');
 
   return (
@@ -511,6 +531,7 @@ export function AdminSyncView({user, onConflictsUpdated}: AdminSyncViewProps) {
                   ['backups', 'النسخ الاحتياطي', HardDrive],
                   ['users', 'المستخدمون', Shield],
                   ['audit', 'سجل التدقيق', Shield],
+                  ['trash', `سلة المحذوفات (${trashPersons.length + trashEvents.length})`, Trash2],
                 ]
               : []),
           ] as Array<[AdminTab, string, React.ComponentType<{className?: string}>]>
@@ -1063,6 +1084,112 @@ export function AdminSyncView({user, onConflictsUpdated}: AdminSyncViewProps) {
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+      {/* Trash / Recycle Bin Tab */}
+      {tab === 'trash' && isAdmin && (
+        <div className="space-y-6">
+          <div className="rounded-lg border border-[#E3DDD1] bg-white p-5">
+            <h3 className="text-sm font-bold text-[#16243E] flex items-center gap-2">
+              <Trash2 className="w-4 h-4 text-[#991B1B]" />
+              <span>سلة المحذوفات (الحذف الآمن مع إمكانية الاسترجاع الكامل)</span>
+            </h3>
+            <p className="text-xs text-[#525B6B] mt-1">
+              السجلات المنقولة إلى هنا مخفية من البحث والتقارير والأقسام، ويمكن للمدير استرجاعها بالكامل في أي وقت.
+            </p>
+          </div>
+
+          <section className="rounded-lg border border-[#E3DDD1] bg-white overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#E3DDD1]">
+              <h4 className="text-xs font-bold text-[#16243E]">ملفات الأشخاص المحذوفة ({trashPersons.length})</h4>
+            </div>
+            {trashPersons.length === 0 ? (
+              <div className="py-8 text-center text-xs text-[#6F7785]">لا توجد ملفات أشخاص في سلة المحذوفات.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-right">
+                  <thead className="bg-[#F7F4EE] text-[#525B6B] border-b border-[#E3DDD1]">
+                    <tr>
+                      <th className="px-4 py-2.5 font-medium">الاسم</th>
+                      <th className="px-4 py-2.5 font-medium">رقم الجواز</th>
+                      <th className="px-4 py-2.5 font-medium">الجنسية</th>
+                      <th className="px-4 py-2.5 font-medium">بواسطة</th>
+                      <th className="px-4 py-2.5 font-medium">تاريخ الحذف</th>
+                      <th className="px-4 py-2.5 font-medium">استرجاع</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E3DDD1]">
+                    {trashPersons.map((p) => (
+                      <tr key={p.id}>
+                        <td className="px-4 py-3 font-medium text-[#16243E]">{p.full_name_ar || p.full_name_en || '—'}</td>
+                        <td className="px-4 py-3 font-mono ltr-inline text-right">{p.passport_number || '—'}</td>
+                        <td className="px-4 py-3">{p.nationality || '—'}</td>
+                        <td className="px-4 py-3 text-[#525B6B]">{p.deleted_by || '—'}</td>
+                        <td className="px-4 py-3 tabular-nums">{formatDateTimeAr(p.deleted_at)}</td>
+                        <td className="px-4 py-3">
+                          <button
+                            type="button"
+                            onClick={() => void handleRestoreTrash('persons', p.id)}
+                            className="inline-flex items-center gap-1 rounded border border-[#166534] bg-[#ECFDF3] px-2.5 py-1 text-[11px] font-medium text-[#166534] hover:bg-[#DCFCE7] cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>استرجاع</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          <section className="rounded-lg border border-[#E3DDD1] bg-white overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#E3DDD1]">
+              <h4 className="text-xs font-bold text-[#16243E]">الأحداث المحذوفة ({trashEvents.length})</h4>
+            </div>
+            {trashEvents.length === 0 ? (
+              <div className="py-8 text-center text-xs text-[#6F7785]">لا توجد أحداث في سلة المحذوفات.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-right">
+                  <thead className="bg-[#F7F4EE] text-[#525B6B] border-b border-[#E3DDD1]">
+                    <tr>
+                      <th className="px-4 py-2.5 font-medium">الشخص</th>
+                      <th className="px-4 py-2.5 font-medium">نوع الحدث</th>
+                      <th className="px-4 py-2.5 font-medium">تاريخ الحدث</th>
+                      <th className="px-4 py-2.5 font-medium">المرجع</th>
+                      <th className="px-4 py-2.5 font-medium">بواسطة</th>
+                      <th className="px-4 py-2.5 font-medium">تاريخ الحذف</th>
+                      <th className="px-4 py-2.5 font-medium">استرجاع</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E3DDD1]">
+                    {trashEvents.map((ev) => (
+                      <tr key={ev.id}>
+                        <td className="px-4 py-3 font-medium text-[#16243E]">{ev.full_name_ar || ev.full_name_en || '—'}</td>
+                        <td className="px-4 py-3">{ev.event_type}</td>
+                        <td className="px-4 py-3 font-mono tabular-nums">{ev.event_date}</td>
+                        <td className="px-4 py-3 font-mono ltr-inline text-right">{ev.reference_number || '—'}</td>
+                        <td className="px-4 py-3 text-[#525B6B]">{ev.deleted_by || '—'}</td>
+                        <td className="px-4 py-3 tabular-nums">{formatDateTimeAr(ev.deleted_at)}</td>
+                        <td className="px-4 py-3">
+                          <button
+                            type="button"
+                            onClick={() => void handleRestoreTrash('events', ev.id)}
+                            className="inline-flex items-center gap-1 rounded border border-[#166534] bg-[#ECFDF3] px-2.5 py-1 text-[11px] font-medium text-[#166534] hover:bg-[#DCFCE7] cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>استرجاع</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </section>

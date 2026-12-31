@@ -56,6 +56,7 @@ import {
   resolveVaultFile,
   checkTesseractCli,
   applyClientOcrResult,
+  buildReviewDraft,
   type ReviewDraft,
   type ReviewRow,
 } from './processor.ts';
@@ -292,15 +293,64 @@ apiRouter.use(requireAuth);
 
 apiRouter.get('/stats', async (_req, res) => {
   const db = getDb();
-  const personsCount = (db.prepare('SELECT COUNT(*) as c FROM persons').get() as {c: number}).c;
-  const eventsCount = (db.prepare('SELECT COUNT(*) as c FROM events').get() as {c: number}).c;
+  const personsCount = (db.prepare('SELECT COUNT(*) as c FROM persons WHERE deleted_at IS NULL').get() as {c: number}).c;
+  const eventsCount = (db.prepare('SELECT COUNT(*) as c FROM events WHERE deleted_at IS NULL').get() as {c: number}).c;
   const entitiesCount = (db.prepare('SELECT COUNT(*) as c FROM entities').get() as {c: number}).c;
   const attachmentsCount = (db.prepare('SELECT COUNT(*) as c FROM attachments').get() as {c: number}).c;
+  const trashCount =
+    (db.prepare('SELECT COUNT(*) as c FROM persons WHERE deleted_at IS NOT NULL').get() as {c: number}).c +
+    (db.prepare('SELECT COUNT(*) as c FROM events WHERE deleted_at IS NOT NULL').get() as {c: number}).c;
   const rawTotal = (db.prepare('SELECT COUNT(*) as c FROM raw_items').get() as {c: number}).c;
   const rawPending = (db.prepare("SELECT COUNT(*) as c FROM raw_items WHERE status IN ('new', 'processing', 'needs_review')").get() as {c: number}).c;
   const rawProcessed = (db.prepare("SELECT COUNT(*) as c FROM raw_items WHERE status = 'processed'").get() as {c: number}).c;
   const pendingConflicts = (db.prepare("SELECT COUNT(*) as c FROM sync_conflicts WHERE status = 'pending'").get() as {c: number}).c;
-  const lastBackup = db.prepare('SELECT filename, created_at, file_size, backup_type FROM backups ORDER BY created_at DESC LIMIT 1').get() || null;
+  const lastBackup = db.prepare('SELECT filename, created_at, file_size, backup_type FROM backups ORDER BY created_at DESC LIMIT 1').get() as
+    | {filename: string; created_at: string; file_size: number; backup_type: string}
+    | undefined;
+  const totalBackups = (db.prepare('SELECT COUNT(*) as c FROM backups').get() as {c: number}).c;
+  const daysSinceBackup = lastBackup
+    ? Math.floor((Date.now() - new Date(lastBackup.created_at).getTime()) / (1000 * 60 * 60 * 24))
+    : null;
+  const backupOverdue7 = !lastBackup || (daysSinceBackup !== null && daysSinceBackup >= 7);
+
+  // Expiry counts across BOTH persons.passport_expiry AND documents.expiry_date (deduped)
+  const seenExpiry = new Set<string>();
+  const expCandidates: string[] = [];
+  const pExpRows = db
+    .prepare("SELECT id, normalized_passport, passport_expiry FROM persons WHERE deleted_at IS NULL AND TRIM(COALESCE(passport_expiry, '')) != ''")
+    .all() as Array<{id: string; normalized_passport: string; passport_expiry: string}>;
+  for (const r of pExpRows) {
+    seenExpiry.add(`${r.id}|${r.normalized_passport}`);
+    expCandidates.push(r.passport_expiry);
+  }
+  const dExpRows = db
+    .prepare("SELECT d.person_id, d.normalized_doc_number, d.expiry_date FROM documents d JOIN persons p ON p.id = d.person_id WHERE d.deleted_at IS NULL AND p.deleted_at IS NULL AND TRIM(COALESCE(d.expiry_date, '')) != ''")
+    .all() as Array<{person_id: string; normalized_doc_number: string; expiry_date: string}>;
+  for (const r of dExpRows) {
+    const key = `${r.person_id}|${r.normalized_doc_number}`;
+    if (seenExpiry.has(key)) continue;
+    seenExpiry.add(key);
+    expCandidates.push(r.expiry_date);
+  }
+  const todayNoon = new Date();
+  todayNoon.setHours(12, 0, 0, 0);
+  let expiredDocs = 0;
+  let expiringSoonDocs = 0;
+  for (const expStr of expCandidates) {
+    const m = expStr.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!m) continue;
+    const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
+    const diff = Math.round((dt.getTime() - todayNoon.getTime()) / (1000 * 60 * 60 * 24));
+    if (diff < 0) expiredDocs++;
+    else if (diff <= 30) expiringSoonDocs++;
+  }
+  const pendingHeldEvents = (
+    db.prepare(`
+      SELECT COUNT(*) as c FROM events
+      WHERE deleted_at IS NULL AND status IN ('محتجز', 'محتجزة', 'قيد المتابعة', 'جاري', 'معلق')
+    `).get() as {c: number}
+  ).c;
+
   const recentRaw = db
     .prepare('SELECT id, original_filename, status, received_at, sender_entity_name, file_extension, duplicate_of_id FROM raw_items ORDER BY received_at DESC LIMIT 6')
     .all();
@@ -327,8 +377,18 @@ apiRouter.get('/stats', async (_req, res) => {
       raw_pending: rawPending,
       raw_processed: rawProcessed,
       pending_conflicts: pendingConflicts,
+      expired_docs: expiredDocs,
+      expiring_soon_docs: expiringSoonDocs,
+      pending_held_events: pendingHeldEvents,
+      trash_count: trashCount,
     },
-    last_backup: lastBackup,
+    last_backup: lastBackup || null,
+    backup_status: {
+      last_backup_at: lastBackup?.created_at || null,
+      days_since_backup: daysSinceBackup,
+      overdue_7_days: backupOverdue7,
+      total_backups: totalBackups,
+    },
     recent_raw: recentRaw,
     recent_events: recentEvents,
     tesseract_cli: tess,
@@ -378,13 +438,14 @@ apiRouter.get('/search', (req, res) => {
   const refFilter = normalizeReference(String(req.query.reference || ''));
 
   const db = getDb();
-  const allPersons = db.prepare('SELECT * FROM persons ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>;
+  const allPersons = db.prepare('SELECT * FROM persons WHERE deleted_at IS NULL ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>;
   const allEvents = db
     .prepare(`
       SELECT e.*, en.name as entity_name, p.full_name_ar, p.full_name_en, p.passport_number
       FROM events e
       LEFT JOIN entities en ON en.id = e.entity_id
       LEFT JOIN persons p ON p.id = e.person_id
+      WHERE e.deleted_at IS NULL AND (p.deleted_at IS NULL OR p.id IS NULL)
       ORDER BY e.event_date DESC
     `)
     .all() as Array<Record<string, unknown>>;
@@ -496,9 +557,10 @@ apiRouter.get('/persons', (_req, res) => {
   const db = getDb();
   const rows = db
     .prepare(`
-      SELECT p.*, (SELECT COUNT(*) FROM events e WHERE e.person_id = p.id) as events_count,
-             (SELECT MAX(e.event_date) FROM events e WHERE e.person_id = p.id) as last_event_date
+      SELECT p.*, (SELECT COUNT(*) FROM events e WHERE e.person_id = p.id AND e.deleted_at IS NULL) as events_count,
+             (SELECT MAX(e.event_date) FROM events e WHERE e.person_id = p.id AND e.deleted_at IS NULL) as last_event_date
       FROM persons p
+      WHERE p.deleted_at IS NULL
       ORDER BY p.updated_at DESC
     `)
     .all();
@@ -507,7 +569,7 @@ apiRouter.get('/persons', (_req, res) => {
 
 apiRouter.get('/persons/:id', (req, res) => {
   const db = getDb();
-  const person = db.prepare('SELECT * FROM persons WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  const person = db.prepare('SELECT * FROM persons WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as Record<string, unknown> | undefined;
   if (!person) {
     res.status(404).json({error: 'ملف الشخص غير موجود'});
     return;
@@ -517,10 +579,14 @@ apiRouter.get('/persons/:id', (req, res) => {
       SELECT e.*, en.name as entity_name
       FROM events e
       LEFT JOIN entities en ON en.id = e.entity_id
-      WHERE e.person_id = ?
+      WHERE e.person_id = ? AND e.deleted_at IS NULL
       ORDER BY e.event_date DESC, e.created_at DESC
     `)
     .all(req.params.id) as Array<Record<string, unknown>>;
+
+  const documents = db
+    .prepare('SELECT * FROM documents WHERE person_id = ? AND deleted_at IS NULL ORDER BY expiry_date ASC, created_at DESC')
+    .all(req.params.id);
 
   const eventIds = events.map((e) => String(e.id));
   const attachments = db
@@ -546,7 +612,7 @@ apiRouter.get('/persons/:id', (req, res) => {
         .all(...idsArr)
     : [];
 
-  res.json({person, events, attachments, raw_sources: rawSources});
+  res.json({person, events, documents, attachments, raw_sources: rawSources});
 });
 
 apiRouter.post('/persons', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
@@ -557,6 +623,9 @@ apiRouter.post('/persons', requireRole('admin', 'data_entry'), (req: AuthedReque
   const dobRaw = String(req.body?.date_of_birth || '').trim();
   const expiryRaw = String(req.body?.passport_expiry || '').trim();
   const gender = String(req.body?.gender || '').trim();
+  const placeOfBirth = String(req.body?.place_of_birth || '').trim();
+  const occupation = String(req.body?.occupation || '').trim();
+  const phone = String(req.body?.phone || '').trim();
   const notes = String(req.body?.notes || '').trim();
   const forceDuplicate = Boolean(req.body?.allow_duplicate_passport);
 
@@ -618,8 +687,8 @@ apiRouter.post('/persons', requireRole('admin', 'data_entry'), (req: AuthedReque
     INSERT INTO persons (
       id, full_name_ar, full_name_ar_original, normalized_name_ar, full_name_en, normalized_name_en,
       passport_number, passport_number_original, normalized_passport, nationality, date_of_birth,
-      gender, passport_expiry, notes, raw_source_ids_json, created_at, updated_at, device_name, version
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 1)
+      gender, passport_expiry, place_of_birth, occupation, phone, notes, raw_source_ids_json, created_at, updated_at, device_name, version
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 1)
   `).run(
     id,
     fullNameAr,
@@ -634,6 +703,9 @@ apiRouter.post('/persons', requireRole('admin', 'data_entry'), (req: AuthedReque
     dob,
     gender,
     expiry,
+    placeOfBirth,
+    occupation,
+    phone,
     notes,
     ts,
     ts,
@@ -669,6 +741,9 @@ apiRouter.put('/persons/:id', requireRole('admin', 'data_entry'), (req: AuthedRe
   const dob = req.body?.date_of_birth !== undefined ? String(req.body.date_of_birth).trim() : String(existing.date_of_birth);
   const gender = req.body?.gender !== undefined ? String(req.body.gender).trim() : String(existing.gender);
   const expiry = req.body?.passport_expiry !== undefined ? String(req.body.passport_expiry).trim() : String(existing.passport_expiry);
+  const placeOfBirth = req.body?.place_of_birth !== undefined ? String(req.body.place_of_birth).trim() : String(existing.place_of_birth || '');
+  const occupation = req.body?.occupation !== undefined ? String(req.body.occupation).trim() : String(existing.occupation || '');
+  const phone = req.body?.phone !== undefined ? String(req.body.phone).trim() : String(existing.phone || '');
   const notes = req.body?.notes !== undefined ? String(req.body.notes).trim() : String(existing.notes);
 
   if (!fullNameAr && !fullNameEn) {
@@ -679,7 +754,7 @@ apiRouter.put('/persons/:id', requireRole('admin', 'data_entry'), (req: AuthedRe
   const normPass = normalizePassport(passport);
   if (normPass && !req.body?.allow_duplicate_passport) {
     const dup = db
-      .prepare('SELECT id, full_name_ar, full_name_en, passport_number FROM persons WHERE normalized_passport = ? AND id != ? LIMIT 1')
+      .prepare('SELECT id, full_name_ar, full_name_en, passport_number FROM persons WHERE normalized_passport = ? AND id != ? AND deleted_at IS NULL LIMIT 1')
       .get(normPass, req.params.id) as {id: string; full_name_ar: string; full_name_en: string; passport_number: string} | undefined;
     if (dup) {
       res.status(409).json({error: `رقم الجواز مستخدم في ملف آخر: ${dup.full_name_ar || dup.full_name_en}`});
@@ -693,7 +768,8 @@ apiRouter.put('/persons/:id', requireRole('admin', 'data_entry'), (req: AuthedRe
     UPDATE persons
     SET full_name_ar = ?, normalized_name_ar = ?, full_name_en = ?, normalized_name_en = ?,
         passport_number = ?, normalized_passport = ?, nationality = ?, date_of_birth = ?,
-        gender = ?, passport_expiry = ?, notes = ?, updated_at = ?, device_name = ?, version = version + 1
+        gender = ?, passport_expiry = ?, place_of_birth = ?, occupation = ?, phone = ?, notes = ?,
+        updated_at = ?, device_name = ?, version = version + 1
     WHERE id = ?
   `).run(
     fullNameAr,
@@ -706,31 +782,155 @@ apiRouter.put('/persons/:id', requireRole('admin', 'data_entry'), (req: AuthedRe
     dob,
     gender,
     expiry,
+    placeOfBirth,
+    occupation,
+    phone,
     notes,
     ts,
     dev,
     req.params.id
   );
 
-  writeAuditLog(req.user!.id, req.user!.username, 'update', 'persons', String(req.params.id), `تعديل ملف شخص: ${fullNameAr || fullNameEn}`, {}, dev);
+  writeAuditLog(
+    req.user!.id,
+    req.user!.username,
+    'update',
+    'persons',
+    String(req.params.id),
+    `تعديل ملف شخص: ${fullNameAr || fullNameEn}`,
+    {
+      before: {
+        full_name_ar: existing.full_name_ar,
+        full_name_en: existing.full_name_en,
+        passport_number: existing.passport_number,
+        nationality: existing.nationality,
+        passport_expiry: existing.passport_expiry,
+        place_of_birth: existing.place_of_birth,
+        occupation: existing.occupation,
+        phone: existing.phone,
+      },
+      after: {
+        full_name_ar: fullNameAr,
+        full_name_en: fullNameEn,
+        passport_number: passport,
+        nationality,
+        passport_expiry: expiry,
+        place_of_birth: placeOfBirth,
+        occupation,
+        phone,
+      },
+    },
+    dev
+  );
   const updated = db.prepare('SELECT * FROM persons WHERE id = ?').get(req.params.id);
   res.json({person: updated});
 });
 
+// Soft delete person (moves to recycle bin instead of permanent deletion)
 apiRouter.delete('/persons/:id', requireRole('admin'), (req: AuthedRequest, res) => {
   const db = getDb();
-  const existing = db.prepare('SELECT * FROM persons WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  const existing = db.prepare('SELECT * FROM persons WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as Record<string, unknown> | undefined;
   if (!existing) {
     res.status(404).json({error: 'الملف غير موجود'});
     return;
   }
-  const evCount = (db.prepare('SELECT COUNT(*) as c FROM events WHERE person_id = ?').get(req.params.id) as {c: number}).c;
-  if (evCount > 0) {
-    res.status(400).json({error: `لا يمكن حذف ملف مرتبط بـ ${evCount} حدث؛ احذف الأحداث المرتبطة أولاً`});
+  const ts = nowIso();
+  db.prepare('UPDATE persons SET deleted_at = ?, deleted_by = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(
+    ts,
+    req.user!.username,
+    ts,
+    req.params.id
+  );
+  writeAuditLog(req.user!.id, req.user!.username, 'soft_delete', 'persons', String(req.params.id), `نقل ملف شخص إلى سلة المحذوفات: ${existing.full_name_ar || existing.full_name_en}`, {}, getDeviceNameFromReq(req));
+  res.json({ok: true, moved_to_trash: true});
+});
+
+// Multiple documents per person CRUD
+apiRouter.post('/persons/:id/documents', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const person = db.prepare('SELECT id, full_name_ar, full_name_en FROM persons WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as
+    | {id: string; full_name_ar: string; full_name_en: string}
+    | undefined;
+  if (!person) {
+    res.status(404).json({error: 'ملف الشخص غير موجود'});
     return;
   }
-  db.prepare('DELETE FROM persons WHERE id = ?').run(req.params.id);
-  writeAuditLog(req.user!.id, req.user!.username, 'delete', 'persons', String(req.params.id), `حذف ملف شخص: ${existing.full_name_ar || existing.full_name_en}`, {}, getDeviceNameFromReq(req));
+  const docType = String(req.body?.doc_type || 'جواز').trim() || 'جواز';
+  const docNumber = String(req.body?.doc_number || '').trim();
+  const issuingAuthority = String(req.body?.issuing_authority || '').trim();
+  const issueDate = String(req.body?.issue_date || '').trim();
+  const expiryDate = String(req.body?.expiry_date || '').trim();
+  const notes = String(req.body?.notes || '').trim();
+  if (!docNumber) {
+    res.status(400).json({error: 'رقم الوثيقة إلزامي'});
+    return;
+  }
+  const normDoc = normalizePassport(docNumber);
+  const dup = db
+    .prepare('SELECT id, person_id, doc_number FROM documents WHERE normalized_doc_number = ? AND deleted_at IS NULL LIMIT 1')
+    .get(normDoc) as {id: string; person_id: string; doc_number: string} | undefined;
+  if (dup) {
+    res.status(409).json({error: `رقم الوثيقة (${dup.doc_number}) مسجل بالفعل`, duplicate_doc: dup});
+    return;
+  }
+  const id = newId();
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+  db.prepare(`
+    INSERT INTO documents (id, person_id, doc_type, doc_number, normalized_doc_number, issuing_authority, issue_date, expiry_date, notes, created_at, updated_at, device_name, version)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+  `).run(id, person.id, docType, docNumber, normDoc, issuingAuthority, issueDate, expiryDate, notes, ts, ts, dev);
+  writeAuditLog(req.user!.id, req.user!.username, 'create', 'documents', id, `إضافة وثيقة (${docType}: ${docNumber}) لملف: ${person.full_name_ar || person.full_name_en}`, {}, dev);
+  res.status(201).json({document: db.prepare('SELECT * FROM documents WHERE id = ?').get(id)});
+});
+
+apiRouter.delete('/documents/:id', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM documents WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({error: 'الوثيقة غير موجودة'});
+    return;
+  }
+  const ts = nowIso();
+  db.prepare('UPDATE documents SET deleted_at = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(ts, ts, req.params.id);
+  writeAuditLog(req.user!.id, req.user!.username, 'soft_delete', 'documents', String(req.params.id), `حذف وثيقة: ${existing.doc_number}`, {}, getDeviceNameFromReq(req));
+  res.json({ok: true});
+});
+
+// Recycle Bin (Trash) API — Admin Only
+apiRouter.get('/trash', requireRole('admin'), (_req, res) => {
+  const db = getDb();
+  const persons = db
+    .prepare('SELECT id, full_name_ar, full_name_en, passport_number, nationality, deleted_at, deleted_by FROM persons WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')
+    .all();
+  const events = db
+    .prepare(`
+      SELECT e.id, e.event_type, e.event_date, e.reference_number, e.status, e.deleted_at, e.deleted_by,
+             p.full_name_ar, p.full_name_en
+      FROM events e
+      LEFT JOIN persons p ON p.id = e.person_id
+      WHERE e.deleted_at IS NOT NULL
+      ORDER BY e.deleted_at DESC
+    `)
+    .all();
+  res.json({persons, events});
+});
+
+apiRouter.post('/trash/restore', requireRole('admin'), (req: AuthedRequest, res) => {
+  const table = String(req.body?.table || '');
+  const id = String(req.body?.id || '').trim();
+  if ((table !== 'persons' && table !== 'events') || !id) {
+    res.status(400).json({error: 'معرّف السجل أو الجدول غير صالح'});
+    return;
+  }
+  const db = getDb();
+  const existing = db.prepare(`SELECT id FROM ${table} WHERE id = ? AND deleted_at IS NOT NULL`).get(id);
+  if (!existing) {
+    res.status(404).json({error: 'السجل غير موجود في سلة المحذوفات'});
+    return;
+  }
+  db.prepare(`UPDATE ${table} SET deleted_at = NULL, deleted_by = '', updated_at = ?, version = version + 1 WHERE id = ?`).run(nowIso(), id);
+  writeAuditLog(req.user!.id, req.user!.username, 'restore', table, id, `استرجاع سجل من سلة المحذوفات (${table})`, {}, getDeviceNameFromReq(req));
   res.json({ok: true});
 });
 
@@ -935,6 +1135,7 @@ apiRouter.get('/events', (_req, res) => {
       FROM events e
       LEFT JOIN persons p ON p.id = e.person_id
       LEFT JOIN entities en ON en.id = e.entity_id
+      WHERE e.deleted_at IS NULL AND (p.deleted_at IS NULL OR p.id IS NULL)
       ORDER BY e.event_date DESC, e.created_at DESC
     `)
     .all();
@@ -1039,14 +1240,20 @@ apiRouter.put('/events/:id', requireRole('admin', 'data_entry'), (req: AuthedReq
 
 apiRouter.delete('/events/:id', requireRole('admin'), (req: AuthedRequest, res) => {
   const db = getDb();
-  const existing = db.prepare('SELECT * FROM events WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  const existing = db.prepare('SELECT * FROM events WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as Record<string, unknown> | undefined;
   if (!existing) {
     res.status(404).json({error: 'الحدث غير موجود'});
     return;
   }
-  db.prepare('DELETE FROM events WHERE id = ?').run(req.params.id);
-  writeAuditLog(req.user!.id, req.user!.username, 'delete', 'events', String(req.params.id), `حذف حدث: ${existing.event_type}`, {}, getDeviceNameFromReq(req));
-  res.json({ok: true});
+  const ts = nowIso();
+  db.prepare('UPDATE events SET deleted_at = ?, deleted_by = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(
+    ts,
+    req.user!.username,
+    ts,
+    req.params.id
+  );
+  writeAuditLog(req.user!.id, req.user!.username, 'soft_delete', 'events', String(req.params.id), `نقل حدث إلى سلة المحذوفات: ${existing.event_type}`, {}, getDeviceNameFromReq(req));
+  res.json({ok: true, moved_to_trash: true});
 });
 
 // ---------- Attachments CRUD ----------
@@ -1629,73 +1836,281 @@ apiRouter.get('/reports/query', (req, res) => {
 
   const rows = db
     .prepare(`
-      SELECT e.id, e.event_type, e.event_date, e.reference_number, e.trip_name, e.status, e.description,
+      SELECT e.id, e.entity_id, e.event_type, e.event_date, e.reference_number, e.trip_name, e.status, e.description,
              p.id as person_id, p.full_name_ar, p.full_name_en, p.passport_number, p.nationality, p.date_of_birth, p.gender,
              en.name as entity_name, e.device_name, e.created_at
       FROM events e
       LEFT JOIN persons p ON p.id = e.person_id
       LEFT JOIN entities en ON en.id = e.entity_id
+      WHERE e.deleted_at IS NULL AND (p.deleted_at IS NULL OR p.id IS NULL)
       ORDER BY e.event_date DESC, p.full_name_ar ASC
     `)
     .all() as Array<Record<string, unknown>>;
 
-  const filtered = rows.filter((r) => {
-    if (dateFrom && String(r.event_date || '') < dateFrom) return false;
-    if (dateTo && String(r.event_date || '') > dateTo) return false;
-    if (entityId && r.entity_name !== entityId) {
-      // Check entity_id match via separate lookup if UUID
-      if (entityId.length > 20) return false;
+  const matchesNonDateFilters = (r: Record<string, unknown>) => {
+    if (entityId && String(r.entity_name || '') !== entityId && String(r.entity_id || '') !== entityId) {
+      return false;
     }
     if (nationality && !normalizeArabic(String(r.nationality || '')).includes(nationality)) return false;
     if (eventType && !normalizeArabic(String(r.event_type || '')).includes(eventType)) return false;
     if (status && !normalizeArabic(String(r.status || '')).includes(status)) return false;
     if (tripName && !normalizeArabic(String(r.trip_name || '')).includes(tripName) && !normalizeArabic(String(r.reference_number || '')).includes(tripName)) return false;
     return true;
+  };
+
+  const filtered = rows.filter((r) => {
+    if (dateFrom && String(r.event_date || '') < dateFrom) return false;
+    if (dateTo && String(r.event_date || '') > dateTo) return false;
+    return matchesNonDateFilters(r);
   });
 
-  // Breakdown counts
+  // Breakdown counts (including by_status)
   const byNationality: Record<string, number> = {};
   const byEntity: Record<string, number> = {};
   const byType: Record<string, number> = {};
+  const byStatus: Record<string, number> = {};
   for (const r of filtered) {
     const nat = String(r.nationality || 'غير محدد');
     const ent = String(r.entity_name || 'بدون جهة');
     const typ = String(r.event_type || 'أخرى');
+    const st = String(r.status || 'غير محدد');
     byNationality[nat] = (byNationality[nat] || 0) + 1;
     byEntity[ent] = (byEntity[ent] || 0) + 1;
     byType[typ] = (byType[typ] || 0) + 1;
+    byStatus[st] = (byStatus[st] || 0) + 1;
   }
 
-  res.json({rows: filtered, breakdown: {by_nationality: byNationality, by_entity: byEntity, by_type: byType}});
+  // Optional period-over-period comparison when both date_from and date_to are provided
+  let comparison: {
+    current_count: number;
+    previous_count: number;
+    diff: number;
+    pct_change: number | null;
+    prev_from: string;
+    prev_to: string;
+  } | null = null;
+  if (dateFrom && dateTo && dateFrom <= dateTo) {
+    const d1 = new Date(`${dateFrom}T12:00:00`);
+    const d2 = new Date(`${dateTo}T12:00:00`);
+    const spanDays = Math.max(1, Math.round((d2.getTime() - d1.getTime()) / 86400_000) + 1);
+    const prevToDt = new Date(d1.getTime() - 86400_000);
+    const prevFromDt = new Date(prevToDt.getTime() - (spanDays - 1) * 86400_000);
+    const fmt = (d: Date) => d.toISOString().slice(0, 10);
+    const prevFrom = fmt(prevFromDt);
+    const prevTo = fmt(prevToDt);
+    const prevCount = rows.filter((r) => {
+      const ed = String(r.event_date || '');
+      return ed >= prevFrom && ed <= prevTo && matchesNonDateFilters(r);
+    }).length;
+    const diff = filtered.length - prevCount;
+    const pctChange = prevCount > 0 ? Math.round((diff / prevCount) * 100) : null;
+    comparison = {current_count: filtered.length, previous_count: prevCount, diff, pct_change: pctChange, prev_from: prevFrom, prev_to: prevTo};
+  }
+
+  res.json({
+    rows: filtered,
+    breakdown: {by_nationality: byNationality, by_entity: byEntity, by_type: byType, by_status: byStatus},
+    comparison,
+  });
 });
+
+apiRouter.get('/reports/alerts', (req, res) => {
+  const db = getDb();
+  const warnDays = Math.min(365, Math.max(1, Number(req.query.days || 30)));
+  const todayNoon = new Date();
+  todayNoon.setHours(12, 0, 0, 0);
+
+  const personsWithExpiry = db
+    .prepare(`
+      SELECT id, full_name_ar, full_name_en, passport_number, normalized_passport, nationality, passport_expiry, updated_at
+      FROM persons
+      WHERE deleted_at IS NULL AND TRIM(COALESCE(passport_expiry, '')) != ''
+      ORDER BY passport_expiry ASC
+    `)
+    .all() as Array<{
+    id: string;
+    full_name_ar: string;
+    full_name_en: string;
+    passport_number: string;
+    normalized_passport: string;
+    nationality: string;
+    passport_expiry: string;
+    updated_at: string;
+  }>;
+
+  const expiringDocuments: Array<{
+    person_id: string;
+    full_name_ar: string;
+    full_name_en: string;
+    passport_number: string;
+    doc_type?: string;
+    nationality: string;
+    passport_expiry: string;
+    days_left: number;
+    expiry_state: 'expired' | 'expiring_soon';
+  }> = [];
+  const seenDocKey = new Set<string>();
+
+  for (const p of personsWithExpiry) {
+    const m = p.passport_expiry.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!m) continue;
+    seenDocKey.add(`${p.id}|${p.normalized_passport}`);
+    const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
+    const diff = Math.round((dt.getTime() - todayNoon.getTime()) / (1000 * 60 * 60 * 24));
+    if (diff <= warnDays) {
+      expiringDocuments.push({
+        person_id: p.id,
+        full_name_ar: p.full_name_ar,
+        full_name_en: p.full_name_en,
+        passport_number: p.passport_number,
+        doc_type: 'جواز',
+        nationality: p.nationality,
+        passport_expiry: p.passport_expiry,
+        days_left: diff,
+        expiry_state: diff < 0 ? 'expired' : 'expiring_soon',
+      });
+    }
+  }
+
+  const extraDocs = db
+    .prepare(`
+      SELECT d.person_id, d.doc_type, d.doc_number, d.normalized_doc_number, d.expiry_date,
+             p.full_name_ar, p.full_name_en, p.nationality
+      FROM documents d
+      JOIN persons p ON p.id = d.person_id
+      WHERE d.deleted_at IS NULL AND p.deleted_at IS NULL AND TRIM(COALESCE(d.expiry_date, '')) != ''
+    `)
+    .all() as Array<{
+    person_id: string;
+    doc_type: string;
+    doc_number: string;
+    normalized_doc_number: string;
+    expiry_date: string;
+    full_name_ar: string;
+    full_name_en: string;
+    nationality: string;
+  }>;
+  for (const d of extraDocs) {
+    const key = `${d.person_id}|${d.normalized_doc_number}`;
+    if (seenDocKey.has(key)) continue;
+    const m = d.expiry_date.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!m) continue;
+    seenDocKey.add(key);
+    const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
+    const diff = Math.round((dt.getTime() - todayNoon.getTime()) / (1000 * 60 * 60 * 24));
+    if (diff <= warnDays) {
+      expiringDocuments.push({
+        person_id: d.person_id,
+        full_name_ar: d.full_name_ar,
+        full_name_en: d.full_name_en,
+        passport_number: d.doc_number,
+        doc_type: d.doc_type || 'وثيقة',
+        nationality: d.nationality,
+        passport_expiry: d.expiry_date,
+        days_left: diff,
+        expiry_state: diff < 0 ? 'expired' : 'expiring_soon',
+      });
+    }
+  }
+  expiringDocuments.sort((a, b) => a.days_left - b.days_left);
+
+  const pendingEvents = db
+    .prepare(`
+      SELECT e.id, e.event_type, e.event_date, e.reference_number, e.trip_name, e.status, e.description,
+             p.id as person_id, p.full_name_ar, p.full_name_en, p.passport_number, p.nationality,
+             en.name as entity_name
+      FROM events e
+      LEFT JOIN persons p ON p.id = e.person_id
+      LEFT JOIN entities en ON en.id = e.entity_id
+      WHERE e.deleted_at IS NULL AND (p.deleted_at IS NULL OR p.id IS NULL)
+        AND e.status IN ('محتجز', 'محتجزة', 'قيد المتابعة', 'جاري', 'معلق')
+      ORDER BY
+        CASE WHEN e.status IN ('محتجز', 'محتجزة') THEN 0 ELSE 1 END,
+        e.event_date DESC
+    `)
+    .all();
+
+  const lastBackup = db
+    .prepare('SELECT filename, created_at, file_size, backup_type FROM backups ORDER BY created_at DESC LIMIT 1')
+    .get() as {filename: string; created_at: string; file_size: number; backup_type: string} | undefined;
+  const totalBackups = (db.prepare('SELECT COUNT(*) as c FROM backups').get() as {c: number}).c;
+  const daysSinceBackup = lastBackup
+    ? Math.floor((Date.now() - new Date(lastBackup.created_at).getTime()) / (1000 * 60 * 60 * 24))
+    : null;
+
+  res.json({
+    warn_days: warnDays,
+    expiring_documents: expiringDocuments,
+    pending_events: pendingEvents,
+    backup_status: {
+      last_backup_at: lastBackup?.created_at || null,
+      days_since_backup: daysSinceBackup,
+      overdue_7_days: !lastBackup || (daysSinceBackup !== null && daysSinceBackup >= 7),
+      total_backups: totalBackups,
+    },
+  });
+});
+
+function formatHijriServer(iso?: string): string {
+  if (!iso) return '';
+  const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return '';
+  const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
+  if (Number.isNaN(dt.getTime())) return '';
+  try {
+    const out = new Intl.DateTimeFormat('ar-SA-u-ca-islamic-umalqura-nu-latn', {
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    }).format(dt);
+    return out.includes('هـ') ? out : `${out} هـ`;
+  } catch {
+    return '';
+  }
+}
 
 apiRouter.post('/reports/export-excel', (req: AuthedRequest, res) => {
   const rows = (req.body?.rows as Array<Record<string, unknown>>) || [];
+  const mode = String(req.body?.mode || 'events');
   const title = String(req.body?.title || 'تقرير_السجل_الموحد').replace(/[<>:"/\\|?*]/g, '_');
 
-  const sheetData = rows.map((r, i) => ({
-    'م': i + 1,
-    'الاسم العربي': r.full_name_ar || '',
-    'الاسم الإنجليزي': r.full_name_en || '',
-    'رقم الجواز': r.passport_number || '',
-    'الجنسية': r.nationality || '',
-    'تاريخ الميلاد': r.date_of_birth || '',
-    'الجهة': r.entity_name || '',
-    'نوع الحدث': r.event_type || '',
-    'تاريخ الحدث': r.event_date || '',
-    'المرجع / المحضر': r.reference_number || '',
-    'الرحلة / الكشف': r.trip_name || '',
-    'الحالة': r.status || '',
-    'الوصف': r.description || '',
-  }));
+  const sheetData =
+    mode === 'expiring'
+      ? rows.map((r, i) => ({
+          'م': i + 1,
+          'الاسم العربي': r.full_name_ar || '',
+          'الاسم الإنجليزي': r.full_name_en || '',
+          'رقم الجواز': r.passport_number || '',
+          'الجنسية': r.nationality || '',
+          'تاريخ الانتهاء (ميلادي)': r.passport_expiry || '',
+          'تاريخ الانتهاء (هجري)': formatHijriServer(String(r.passport_expiry || '')),
+          'الأيام المتبقية': r.days_left ?? '',
+          'الحالة': r.expiry_state === 'expired' ? 'منتهية' : 'تنتهي خلال 30 يوماً',
+        }))
+      : rows.map((r, i) => ({
+          'م': i + 1,
+          'الاسم العربي': r.full_name_ar || '',
+          'الاسم الإنجليزي': r.full_name_en || '',
+          'رقم الجواز': r.passport_number || '',
+          'الجنسية': r.nationality || '',
+          'تاريخ الميلاد': r.date_of_birth || '',
+          'الجهة': r.entity_name || '',
+          'نوع الحدث': r.event_type || '',
+          'تاريخ الحدث (ميلادي)': r.event_date || '',
+          'تاريخ الحدث (هجري)': formatHijriServer(String(r.event_date || '')),
+          'المرجع / المحضر': r.reference_number || '',
+          'الرحلة / الكشف': r.trip_name || '',
+          'الحالة': r.status || '',
+          'الوصف': r.description || '',
+        }));
 
   const ws = XLSX.utils.json_to_sheet(sheetData);
   const wb = XLSX.utils.book_new();
   wb.Workbook = {Views: [{RTL: true}]};
-  XLSX.utils.book_append_sheet(wb, ws, 'التقرير');
+  XLSX.utils.book_append_sheet(wb, ws, mode === 'expiring' ? 'الوثائق المنتهية' : 'التقرير');
   const buf = XLSX.write(wb, {type: 'buffer', bookType: 'xlsx'}) as Buffer;
 
-  writeAuditLog(req.user!.id, req.user!.username, 'export_excel', 'reports', title, `تصدير تقرير إكسل (${rows.length} صف)`, {}, getDeviceNameFromReq(req));
+  writeAuditLog(req.user!.id, req.user!.username, 'export_excel', 'reports', title, `تصدير تقرير إكسل (${rows.length} صف)`, {mode}, getDeviceNameFromReq(req));
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Length', String(buf.length));
   res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(title)}.xlsx`);
@@ -2175,6 +2590,7 @@ apiRouter.get('/sections/counts', (_req, res) => {
       SELECT e.event_type, e.description, e.trip_name, COALESCE(p.nationality, '') as nationality
       FROM events e
       LEFT JOIN persons p ON p.id = e.person_id
+      WHERE e.deleted_at IS NULL AND (p.deleted_at IS NULL OR p.id IS NULL)
     `)
     .all() as Array<{event_type: string; description: string; trip_name: string; nationality: string}>;
 
@@ -2210,6 +2626,7 @@ apiRouter.get('/sections/:key', (req, res) => {
       FROM events e
       LEFT JOIN persons p ON p.id = e.person_id
       LEFT JOIN entities en ON en.id = e.entity_id
+      WHERE e.deleted_at IS NULL AND (p.deleted_at IS NULL OR p.id IS NULL)
       ORDER BY e.event_date DESC, e.created_at DESC
     `)
     .all() as Array<Record<string, unknown>>;
@@ -2237,4 +2654,172 @@ apiRouter.get('/sections/:key', (req, res) => {
       raw_source_ids: parseJsonSafe<string[]>(String(r.raw_source_ids_json || '[]'), []),
     })),
   });
+});
+
+// ---------- Batch 3: Unified Excel Template & Manual Column Mapping ----------
+
+apiRouter.get('/import/template.xlsx', (_req, res) => {
+  const sampleRow = [
+    {
+      'الاسم بالعربي': 'أحمد محمد علي',
+      'الاسم بالإنجليزي': 'AHMED MOHAMED ALI',
+      'الجنسية': 'مصري',
+      'الجنس': 'ذكر',
+      'تاريخ الميلاد': '1990-05-15',
+      'محل الميلاد': 'القاهرة',
+      'المهنة': 'مهندس',
+      'رقم الهاتف': '770000000',
+      'رقم الجواز': 'X1234567',
+      'جهة إصدار الجواز': 'القاهرة',
+      'تاريخ إصدار الجواز': '2022-01-01',
+      'تاريخ انتهاء الجواز': '2028-01-01',
+      'نوع الحدث': 'التأشيرات',
+      'تاريخ الحدث': '2026-12-30',
+      'مكان الحدث': 'مطار العاصمة',
+      'المرجع': '100',
+      'الجهة': 'منظمة الإغاثة الدولية',
+      'الإجراء المتخذ': 'إدخال معاملة',
+      'النتيجة': 'منجز',
+      'ملاحظات': 'سطر توضيحي وهمي — احذفه قبل رفع ملفك الفعلي',
+    },
+  ];
+  const guideRows = [
+    {'العمود': 'الاسم بالعربي', 'الحالة': 'إلزامي (أو الإنجليزي)', 'الوصف': 'الاسم الكامل كما في الوثيقة'},
+    {'العمود': 'الاسم بالإنجليزي', 'الحالة': 'اختياري', 'الوصف': 'الاسم بالحروف الإنجليزية إن وجد'},
+    {'العمود': 'رقم الجواز', 'الحالة': 'مستحسن جداً', 'الوصف': 'لمطابقة الشخص وعدم تكراره'},
+    {'العمود': 'تاريخ الميلاد / الانتهاء / الحدث', 'الحالة': 'اختياري', 'الوصف': 'يقبل الصيغ: 2026-12-30 أو 30/12/2026'},
+    {'العمود': 'نوع الحدث', 'الحالة': 'مستحسن', 'الوصف': 'طلبات الزواج، التأشيرات، تأشيرات اليمنيين، الإقامات، الجوازات والوثائق، المخالفات والترحيل والبلاغات، مكاتب النقل، حركة المنافذ والرحلات'},
+    {'العمود': 'النتيجة', 'الحالة': 'اختياري', 'الوصف': 'منجز / قيد المتابعة / محتجزة / مرفوض'},
+  ];
+  const wb = XLSX.utils.book_new();
+  wb.Workbook = {Views: [{RTL: true}]};
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sampleRow), 'البيانات');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(guideRows), 'تعليمات الأعمدة');
+  const buf = XLSX.write(wb, {type: 'buffer', bookType: 'xlsx'}) as Buffer;
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Length', String(buf.length));
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent('قالب_الاستيراد_الموحد.xlsx')}`);
+  res.send(buf);
+});
+
+apiRouter.get('/raw-items/:id/columns', (req, res) => {
+  const db = getDb();
+  const item = db.prepare('SELECT id, relative_path, file_extension FROM raw_items WHERE id = ?').get(req.params.id) as
+    | {id: string; relative_path: string; file_extension: string}
+    | undefined;
+  if (!item) {
+    res.status(404).json({error: 'الملف غير موجود'});
+    return;
+  }
+  const ext = (item.file_extension || '').toLowerCase();
+  if (!['.xlsx', '.xls', '.csv'].includes(ext)) {
+    res.status(400).json({error: 'مطابقة الأعمدة متاحة لملفات Excel وCSV فقط'});
+    return;
+  }
+  const absPath = resolveVaultFile(item.relative_path);
+  if (!absPath || !fs.existsSync(absPath)) {
+    res.status(404).json({error: 'ملف الأصل غير متاح على القرص'});
+    return;
+  }
+  const wb = ext === '.csv'
+    ? XLSX.read(fs.readFileSync(absPath, 'utf8').replace(/^\uFEFF/, ''), {type: 'string', cellDates: true})
+    : XLSX.read(fs.readFileSync(absPath), {type: 'buffer', cellDates: true});
+  const firstSheet = wb.SheetNames[0];
+  if (!firstSheet) {
+    res.json({columns: [], sample_rows: []});
+    return;
+  }
+  const ws = wb.Sheets[firstSheet];
+  const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, {defval: ''});
+  const colSet = new Set<string>();
+  for (const r of rows.slice(0, 20)) {
+    for (const k of Object.keys(r)) {
+      if (k && !k.startsWith('__EMPTY')) colSet.add(k);
+    }
+  }
+  const columns = Array.from(colSet);
+  const sampleRows = rows.slice(0, 3).map((r) => {
+    const clean: Record<string, string> = {};
+    for (const c of columns) {
+      const v = r[c];
+      clean[c] = v instanceof Date ? v.toISOString().slice(0, 10) : String(v ?? '').trim();
+    }
+    return clean;
+  });
+  res.json({columns, sample_rows: sampleRows, sheet_name: firstSheet, total_rows: rows.length});
+});
+
+apiRouter.post('/raw-items/:id/reprocess-with-mapping', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const item = db.prepare('SELECT id, relative_path, file_extension, sender_entity_name, original_filename FROM raw_items WHERE id = ?').get(req.params.id) as
+    | {id: string; relative_path: string; file_extension: string; sender_entity_name: string; original_filename: string}
+    | undefined;
+  if (!item) {
+    res.status(404).json({error: 'الملف غير موجود'});
+    return;
+  }
+  const mapping = (req.body?.mapping || {}) as Record<string, string>;
+  const absPath = resolveVaultFile(item.relative_path);
+  if (!absPath || !fs.existsSync(absPath)) {
+    res.status(404).json({error: 'ملف الأصل غير متاح'});
+    return;
+  }
+  const ext = (item.file_extension || '').toLowerCase();
+  const wb = ext === '.csv'
+    ? XLSX.read(fs.readFileSync(absPath, 'utf8').replace(/^\uFEFF/, ''), {type: 'string', cellDates: true})
+    : XLSX.read(fs.readFileSync(absPath), {type: 'buffer', cellDates: true});
+  const firstSheet = wb.SheetNames[0];
+  if (!firstSheet) {
+    res.status(400).json({error: 'الملف لا يحتوي على صفحات بيانات'});
+    return;
+  }
+  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[firstSheet], {defval: ''});
+  const pick = (r: Record<string, unknown>, field: string): string => {
+    const srcCol = mapping[field];
+    if (!srcCol) return '';
+    const v = r[srcCol];
+    if (v instanceof Date) return v.toISOString().slice(0, 10);
+    return String(v ?? '').trim();
+  };
+
+  const candidates = rawRows
+    .map((r) => ({
+      full_name_ar: pick(r, 'full_name_ar'),
+      full_name_en: pick(r, 'full_name_en'),
+      passport_number: pick(r, 'passport_number'),
+      nationality: pick(r, 'nationality'),
+      date_of_birth: pick(r, 'date_of_birth'),
+      gender: pick(r, 'gender'),
+      passport_expiry: pick(r, 'passport_expiry'),
+      entity_name: pick(r, 'entity_name') || item.sender_entity_name,
+      event_type: pick(r, 'event_type'),
+      event_date: pick(r, 'event_date'),
+      reference_number: pick(r, 'reference_number'),
+      trip_name: pick(r, 'trip_name'),
+      status: pick(r, 'status') || 'قيد المتابعة',
+      description: pick(r, 'description'),
+    }))
+    .filter((c) => c.full_name_ar || c.full_name_en || c.passport_number || c.reference_number);
+
+  const sourceKind = ext === '.csv' ? 'csv' : 'excel';
+  const summaryText = candidates.map((c) => `${c.full_name_ar} ${c.event_type} ${c.description}`).join('\n');
+  const draft = buildReviewDraft(
+    candidates,
+    sourceKind,
+    item.sender_entity_name,
+    null,
+    null,
+    'none',
+    false,
+    item.id,
+    `${item.original_filename}\n${summaryText}`
+  );
+  db.prepare(`
+    UPDATE raw_items
+    SET review_draft_json = ?, status = 'needs_review', processing_notes = ?, updated_at = ?, version = version + 1
+    WHERE id = ?
+  `).run(JSON.stringify(draft), `تمت إعادة المطابقة اليدوية للأعمدة (${candidates.length} صف)`, nowIso(), item.id);
+
+  writeAuditLog(req.user!.id, req.user!.username, 'column_remap', 'raw_items', item.id, `إعادة مطابقة أعمدة ملف: ${item.original_filename}`, {rows: candidates.length}, getDeviceNameFromReq(req));
+  res.json({draft});
 });

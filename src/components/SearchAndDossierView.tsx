@@ -1,9 +1,10 @@
 import React, {useEffect, useState} from 'react';
-import {Search, Printer, ArrowRight, FileText, Paperclip, FolderArchive, AlertTriangle, Calendar, Download, Upload} from 'lucide-react';
+import {Search, Printer, ArrowRight, FileText, Paperclip, FolderArchive, AlertTriangle, Calendar, Download, Upload, Plus, Trash2, CreditCard} from 'lucide-react';
 import {apiRequest, apiUploadWithProgress, buildAuthedFileUrl, downloadFileWithProgress} from '../lib/api.ts';
 import type {TransferProgressEvent} from '../lib/transferManager.ts';
 import {ProgressBar} from './ProgressBar.tsx';
-import {formatDateTimeAr, formatFileSize, formatRawStatus, type Entity, type Person, type RegistryEvent, type Attachment, type RawItem} from '../types.ts';
+import {formatDateTimeAr, formatFileSize, formatRawStatus, type AuthUser, type Entity, type Person, type PersonDocument, type RegistryEvent, type Attachment, type RawItem} from '../types.ts';
+import {formatDualDate, getExpiryStatus} from '../lib/dateHijri.ts';
 
 interface SearchResultPerson {
   person: Person;
@@ -13,16 +14,21 @@ interface SearchResultPerson {
 }
 
 interface SearchAndDossierViewProps {
+  user?: AuthUser;
   selectedPersonId: string | null;
   onSelectPerson: (id: string | null) => void;
   onOpenRawReview: (rawItemId: string) => void;
 }
 
 export function SearchAndDossierView({
+  user,
   selectedPersonId,
   onSelectPerson,
   onOpenRawReview,
 }: SearchAndDossierViewProps) {
+  const canWrite = user?.role === 'admin' || user?.role === 'data_entry';
+  const isAdmin = user?.role === 'admin';
+
   const [query, setQuery] = useState('');
   const [nationality, setNationality] = useState('');
   const [entityId, setEntityId] = useState('');
@@ -39,6 +45,7 @@ export function SearchAndDossierView({
   const [dossier, setDossier] = useState<{
     person: Person;
     events: RegistryEvent[];
+    documents?: PersonDocument[];
     attachments: Attachment[];
     raw_sources: RawItem[];
   } | null>(null);
@@ -47,16 +54,74 @@ export function SearchAndDossierView({
   const [attProgress, setAttProgress] = useState<TransferProgressEvent | null>(null);
   const [attMsg, setAttMsg] = useState('');
 
+  const [showAddDoc, setShowAddDoc] = useState(false);
+  const [docForm, setDocForm] = useState({
+    doc_type: 'جواز سفر',
+    doc_number: '',
+    issuing_authority: '',
+    issue_date: '',
+    expiry_date: '',
+    notes: '',
+  });
+  const [docMsg, setDocMsg] = useState<{type: 'ok' | 'err'; text: string} | null>(null);
+  const [docSaving, setDocSaving] = useState(false);
+  const [confirmTrash, setConfirmTrash] = useState(false);
+
   const reloadDossier = () => {
     if (!selectedPersonId) return;
     apiRequest<{
       person: Person;
       events: RegistryEvent[];
+      documents?: PersonDocument[];
       attachments: Attachment[];
       raw_sources: RawItem[];
     }>(`/api/persons/${selectedPersonId}`)
       .then((res) => setDossier(res))
       .catch(() => setDossier(null));
+  };
+
+  const handleAddDocument = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedPersonId || !docForm.doc_number.trim()) return;
+    setDocSaving(true);
+    setDocMsg(null);
+    try {
+      await apiRequest(`/api/persons/${selectedPersonId}/documents`, {
+        method: 'POST',
+        body: JSON.stringify(docForm),
+      });
+      setDocForm({doc_type: 'جواز سفر', doc_number: '', issuing_authority: '', issue_date: '', expiry_date: '', notes: ''});
+      setShowAddDoc(false);
+      setDocMsg({type: 'ok', text: 'تمت إضافة الوثيقة إلى ملف الشخص بنجاح.'});
+      reloadDossier();
+    } catch (err) {
+      setDocMsg({type: 'err', text: err instanceof Error ? err.message : 'تعذر إضافة الوثيقة'});
+    } finally {
+      setDocSaving(false);
+    }
+  };
+
+  const handleDeleteDocument = async (docId: string) => {
+    setDocMsg(null);
+    try {
+      await apiRequest(`/api/documents/${docId}`, {method: 'DELETE'});
+      setDocMsg({type: 'ok', text: 'تم حذف الوثيقة من ملف الشخص.'});
+      reloadDossier();
+    } catch (err) {
+      setDocMsg({type: 'err', text: err instanceof Error ? err.message : 'تعذر حذف الوثيقة'});
+    }
+  };
+
+  const handleMovePersonToTrash = async () => {
+    if (!selectedPersonId) return;
+    try {
+      await apiRequest(`/api/persons/${selectedPersonId}`, {method: 'DELETE'});
+      setConfirmTrash(false);
+      onSelectPerson(null);
+      void runSearch();
+    } catch (err) {
+      setDocMsg({type: 'err', text: err instanceof Error ? err.message : 'تعذر نقل الملف إلى سلة المحذوفات'});
+    }
   };
 
   const handleDossierFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -102,9 +167,13 @@ export function SearchAndDossierView({
       return;
     }
     setDossierLoading(true);
+    setConfirmTrash(false);
+    setDocMsg(null);
+    setShowAddDoc(false);
     apiRequest<{
       person: Person;
       events: RegistryEvent[];
+      documents?: PersonDocument[];
       attachments: Attachment[];
       raw_sources: RawItem[];
     }>(`/api/persons/${selectedPersonId}`)
@@ -171,7 +240,7 @@ export function SearchAndDossierView({
       );
     }
 
-    const {person, events: pEvents, attachments, raw_sources} = dossier;
+    const {person, events: pEvents, documents = [], attachments, raw_sources} = dossier;
     return (
       <div className="space-y-6 print-page">
         <div className="flex flex-wrap items-center justify-between gap-3 no-print">
@@ -183,14 +252,46 @@ export function SearchAndDossierView({
             <ArrowRight className="w-4 h-4" />
             <span>العودة إلى نتائج البحث</span>
           </button>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="flex items-center gap-2 rounded-md bg-[#16243E] px-4 py-2 text-xs font-medium text-white hover:bg-[#0F1A2E] cursor-pointer"
-          >
-            <Printer className="w-4 h-4" />
-            <span>طباعة ملف الشخص كاملاً</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {isAdmin && (
+              confirmTrash ? (
+                <div className="flex items-center gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-1.5 text-xs">
+                  <span className="text-[#991B1B] font-medium">نقل الملف إلى سلة المحذوفات؟</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleMovePersonToTrash()}
+                    className="rounded bg-[#991B1B] px-2.5 py-1 text-white font-medium cursor-pointer"
+                  >
+                    تأكيد النقل
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmTrash(false)}
+                    className="rounded border border-[#C9C0AF] bg-white px-2.5 py-1 text-[#525B6B] cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmTrash(true)}
+                  className="flex items-center gap-1.5 rounded-md border border-[#FECACA] bg-white px-3 py-2 text-xs font-medium text-[#991B1B] hover:bg-[#FEF2F2] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>نقل إلى سلة المحذوفات</span>
+                </button>
+              )
+            )}
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="flex items-center gap-2 rounded-md bg-[#16243E] px-4 py-2 text-xs font-medium text-white hover:bg-[#0F1A2E] cursor-pointer"
+            >
+              <Printer className="w-4 h-4" />
+              <span>طباعة ملف الشخص كاملاً</span>
+            </button>
+          </div>
         </div>
 
         {/* Print Header */}
@@ -198,6 +299,22 @@ export function SearchAndDossierView({
           <div className="text-lg font-bold">نظام السجل الموحد — بطاقة ملف شخص كامل</div>
           <div className="text-xs text-gray-600">تاريخ الطباعة: {formatDateTimeAr(new Date().toISOString())}</div>
         </div>
+
+        {/* Passport Expiry Alert Banner */}
+        {(() => {
+          const exp = getExpiryStatus(person.passport_expiry, 30);
+          if (exp.state !== 'expired' && exp.state !== 'expiring_soon') return null;
+          return (
+            <div className={`rounded-lg border px-4 py-3 text-sm font-medium flex flex-wrap items-center justify-between gap-2 ${exp.badgeCls}`}>
+              <span>
+                تنبيه وثيقة: جواز السفر ({person.passport_number || 'بدون رقم'}) — <strong>{exp.label}</strong>
+              </span>
+              <span className="font-mono text-xs tabular-nums">
+                {formatDualDate(person.passport_expiry).gregorian} · {formatDualDate(person.passport_expiry).hijri}
+              </span>
+            </div>
+          );
+        })()}
 
         {/* Profile Card */}
         <section className="rounded-lg border border-[#E3DDD1] bg-white p-6">
@@ -233,7 +350,10 @@ export function SearchAndDossierView({
             </div>
             <div>
               <div className="text-xs text-[#6F7785]">تاريخ الميلاد</div>
-              <div className="mt-1 text-sm font-mono tabular-nums text-[#16243E]">{person.date_of_birth || '—'}</div>
+              <div className="mt-1 text-sm font-mono tabular-nums text-[#16243E]">{formatDualDate(person.date_of_birth).gregorian}</div>
+              {formatDualDate(person.date_of_birth).hijri && (
+                <div className="text-[11px] text-[#6F7785] mt-0.5">{formatDualDate(person.date_of_birth).hijri}</div>
+              )}
             </div>
             <div>
               <div className="text-xs text-[#6F7785]">الجنس</div>
@@ -241,14 +361,208 @@ export function SearchAndDossierView({
             </div>
             <div>
               <div className="text-xs text-[#6F7785]">انتهاء الجواز</div>
-              <div className="mt-1 text-sm font-mono tabular-nums text-[#16243E]">{person.passport_expiry || '—'}</div>
+              <div className="mt-1 text-sm font-mono tabular-nums text-[#16243E]">{formatDualDate(person.passport_expiry).gregorian}</div>
+              {formatDualDate(person.passport_expiry).hijri && (
+                <div className="text-[11px] text-[#6F7785] mt-0.5">{formatDualDate(person.passport_expiry).hijri}</div>
+              )}
+              {(() => {
+                const exp = getExpiryStatus(person.passport_expiry, 30);
+                if (exp.state === 'none' || exp.state === 'valid') return null;
+                return (
+                  <span className={`inline-block mt-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${exp.badgeCls}`}>
+                    {exp.label}
+                  </span>
+                );
+              })()}
             </div>
           </div>
+
+          {(person.place_of_birth || person.occupation || person.phone) && (
+            <div className="mt-5 pt-4 border-t border-[#E3DDD1] grid grid-cols-1 sm:grid-cols-3 gap-5">
+              <div>
+                <div className="text-xs text-[#6F7785]">محل الميلاد</div>
+                <div className="mt-1 text-sm text-[#16243E]">{person.place_of_birth || '—'}</div>
+              </div>
+              <div>
+                <div className="text-xs text-[#6F7785]">المهنة</div>
+                <div className="mt-1 text-sm text-[#16243E]">{person.occupation || '—'}</div>
+              </div>
+              <div>
+                <div className="text-xs text-[#6F7785]">رقم الهاتف</div>
+                <div className="mt-1 text-sm font-mono ltr-inline text-right text-[#16243E]">{person.phone || '—'}</div>
+              </div>
+            </div>
+          )}
 
           {person.notes && (
             <div className="mt-5 pt-4 border-t border-[#E3DDD1] text-sm text-[#525B6B]">
               <span className="font-medium text-[#16243E]">ملاحظات: </span>
               {person.notes}
+            </div>
+          )}
+        </section>
+
+        {/* Multiple Documents Section */}
+        <section className="rounded-lg border border-[#E3DDD1] bg-white">
+          <div className="px-6 py-4 border-b border-[#E3DDD1] flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-[#16243E] flex items-center gap-2">
+              <CreditCard className="w-4 h-4" />
+              <span>الوثائق المسجلة للشخص ({documents.length})</span>
+            </h2>
+            {canWrite && (
+              <button
+                type="button"
+                onClick={() => setShowAddDoc((v) => !v)}
+                className="flex items-center gap-1 rounded border border-[#16243E] px-2.5 py-1 text-xs font-medium text-[#16243E] hover:bg-[#EFEAE0] cursor-pointer no-print"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{showAddDoc ? 'إغلاق النموذج' : 'إضافة وثيقة'}</span>
+              </button>
+            )}
+          </div>
+
+          {docMsg && (
+            <div
+              className={`px-6 py-2.5 border-b border-[#E3DDD1] text-xs font-medium no-print ${
+                docMsg.type === 'ok' ? 'bg-[#ECFDF3] text-[#166534]' : 'bg-[#FEF2F2] text-[#991B1B]'
+              }`}
+            >
+              {docMsg.text}
+            </div>
+          )}
+
+          {showAddDoc && canWrite && (
+            <form onSubmit={(e) => void handleAddDocument(e)} className="px-6 py-4 border-b border-[#E3DDD1] bg-[#FAF8F4] space-y-3 no-print">
+              <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#525B6B] mb-1">نوع الوثيقة</label>
+                  <select
+                    value={docForm.doc_type}
+                    onChange={(e) => setDocForm({...docForm, doc_type: e.target.value})}
+                    className="w-full rounded border border-[#C9C0AF] px-2.5 py-1.5 text-xs bg-white"
+                  >
+                    <option value="جواز سفر">جواز سفر</option>
+                    <option value="بطاقة إقامة">بطاقة إقامة</option>
+                    <option value="تأشيرة">تأشيرة</option>
+                    <option value="بطاقة هوية">بطاقة هوية</option>
+                    <option value="وثيقة سفر">وثيقة سفر</option>
+                    <option value="أخرى">أخرى</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#525B6B] mb-1">رقم الوثيقة *</label>
+                  <input
+                    required
+                    dir="ltr"
+                    value={docForm.doc_number}
+                    onChange={(e) => setDocForm({...docForm, doc_number: e.target.value})}
+                    className="w-full rounded border border-[#C9C0AF] px-2.5 py-1.5 text-xs font-mono bg-white text-left"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#525B6B] mb-1">جهة الإصدار</label>
+                  <input
+                    value={docForm.issuing_authority}
+                    onChange={(e) => setDocForm({...docForm, issuing_authority: e.target.value})}
+                    className="w-full rounded border border-[#C9C0AF] px-2.5 py-1.5 text-xs bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#525B6B] mb-1">تاريخ الإصدار</label>
+                  <input
+                    type="date"
+                    value={docForm.issue_date}
+                    onChange={(e) => setDocForm({...docForm, issue_date: e.target.value})}
+                    className="w-full rounded border border-[#C9C0AF] px-2.5 py-1.5 text-xs bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-[#525B6B] mb-1">تاريخ الانتهاء</label>
+                  <input
+                    type="date"
+                    value={docForm.expiry_date}
+                    onChange={(e) => setDocForm({...docForm, expiry_date: e.target.value})}
+                    className="w-full rounded border border-[#C9C0AF] px-2.5 py-1.5 text-xs bg-white"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={docForm.notes}
+                  onChange={(e) => setDocForm({...docForm, notes: e.target.value})}
+                  placeholder="ملاحظات على الوثيقة (اختياري)"
+                  className="flex-1 min-w-[200px] rounded border border-[#C9C0AF] px-2.5 py-1.5 text-xs bg-white"
+                />
+                <button
+                  type="submit"
+                  disabled={docSaving}
+                  className="rounded bg-[#16243E] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#0F1A2E] disabled:opacity-60 cursor-pointer"
+                >
+                  {docSaving ? 'جارٍ الحفظ...' : 'حفظ الوثيقة'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {documents.length === 0 ? (
+            <div className="px-6 py-6 text-xs text-[#6F7785] text-center">
+              لا توجد وثائق إضافية مسجلة (جواز السفر الأساسي معروض أعلاه).
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right">
+                <thead className="bg-[#F7F4EE] text-[#525B6B] border-b border-[#E3DDD1]">
+                  <tr>
+                    <th className="px-5 py-2.5 font-medium">نوع الوثيقة</th>
+                    <th className="px-5 py-2.5 font-medium">رقم الوثيقة</th>
+                    <th className="px-5 py-2.5 font-medium">جهة الإصدار</th>
+                    <th className="px-5 py-2.5 font-medium">تاريخ الإصدار</th>
+                    <th className="px-5 py-2.5 font-medium">تاريخ الانتهاء</th>
+                    <th className="px-5 py-2.5 font-medium">ملاحظات</th>
+                    {canWrite && <th className="px-5 py-2.5 font-medium no-print">حذف</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E3DDD1]">
+                  {documents.map((doc) => {
+                    const issueDd = formatDualDate(doc.issue_date);
+                    const expDd = formatDualDate(doc.expiry_date);
+                    const expSt = getExpiryStatus(doc.expiry_date, 30);
+                    return (
+                      <tr key={doc.id} className="hover:bg-[#F7F4EE]/50">
+                        <td className="px-5 py-3 font-medium text-[#16243E]">{doc.doc_type}</td>
+                        <td className="px-5 py-3 font-mono ltr-inline text-right">{doc.doc_number}</td>
+                        <td className="px-5 py-3 text-[#525B6B]">{doc.issuing_authority || '—'}</td>
+                        <td className="px-5 py-3 whitespace-nowrap">
+                          <div className="font-mono tabular-nums">{issueDd.gregorian}</div>
+                          {issueDd.hijri && <div className="text-[10px] text-[#6F7785]">{issueDd.hijri}</div>}
+                        </td>
+                        <td className="px-5 py-3 whitespace-nowrap">
+                          <div className="font-mono tabular-nums">{expDd.gregorian}</div>
+                          {expDd.hijri && <div className="text-[10px] text-[#6F7785]">{expDd.hijri}</div>}
+                          {(expSt.state === 'expired' || expSt.state === 'expiring_soon') && (
+                            <span className={`inline-block mt-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${expSt.badgeCls}`}>
+                              {expSt.label}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-5 py-3 text-[#525B6B]">{doc.notes || '—'}</td>
+                        {canWrite && (
+                          <td className="px-5 py-3 no-print">
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteDocument(doc.id)}
+                              className="p-1 text-[#991B1B] hover:text-[#7F1D1D] cursor-pointer"
+                              title="حذف الوثيقة"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
         </section>
@@ -277,16 +591,22 @@ export function SearchAndDossierView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E3DDD1]">
-                  {pEvents.map((ev) => (
-                    <tr key={ev.id} className="hover:bg-[#F7F4EE]/50">
-                      <td className="px-5 py-3 font-mono tabular-nums whitespace-nowrap">{ev.event_date}</td>
-                      <td className="px-5 py-3 font-medium text-[#16243E]">{ev.event_type}</td>
-                      <td className="px-5 py-3 text-[#525B6B]">{ev.entity_name || '—'}</td>
-                      <td className="px-5 py-3 font-mono ltr-inline text-right text-[#525B6B]">{ev.reference_number || '—'}</td>
-                      <td className="px-5 py-3 text-xs text-[#16243E]">{ev.status}</td>
-                      <td className="px-5 py-3 text-xs text-[#525B6B] max-w-xs">{ev.description || ev.trip_name || '—'}</td>
-                    </tr>
-                  ))}
+                  {pEvents.map((ev) => {
+                    const dd = formatDualDate(ev.event_date);
+                    return (
+                      <tr key={ev.id} className="hover:bg-[#F7F4EE]/50">
+                        <td className="px-5 py-3 whitespace-nowrap">
+                          <div className="font-mono tabular-nums text-[#16243E]">{dd.gregorian}</div>
+                          {dd.hijri && <div className="text-[11px] text-[#6F7785]">{dd.hijri}</div>}
+                        </td>
+                        <td className="px-5 py-3 font-medium text-[#16243E]">{ev.event_type}</td>
+                        <td className="px-5 py-3 text-[#525B6B]">{ev.entity_name || '—'}</td>
+                        <td className="px-5 py-3 font-mono ltr-inline text-right text-[#525B6B]">{ev.reference_number || '—'}</td>
+                        <td className="px-5 py-3 text-xs text-[#16243E]">{ev.status}</td>
+                        <td className="px-5 py-3 text-xs text-[#525B6B] max-w-xs">{ev.description || ev.trip_name || '—'}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
