@@ -1,9 +1,10 @@
 import React, {useEffect, useState} from 'react';
-import {Search, Printer, ArrowRight, FileText, Paperclip, FolderArchive, AlertTriangle, Calendar, Download, Upload, Plus, Trash2, CreditCard} from 'lucide-react';
+import {Search, Printer, ArrowRight, FileText, Paperclip, FolderArchive, AlertTriangle, Calendar, Download, Upload, Plus, Trash2, CreditCard, Building2, FileSignature, Pencil} from 'lucide-react';
 import {apiRequest, apiUploadWithProgress, buildAuthedFileUrl, downloadFileWithProgress} from '../lib/api.ts';
 import type {TransferProgressEvent} from '../lib/transferManager.ts';
 import {ProgressBar} from './ProgressBar.tsx';
-import {formatDateTimeAr, formatFileSize, formatRawStatus, type AuthUser, type Entity, type Person, type PersonDocument, type RegistryEvent, type Attachment, type RawItem} from '../types.ts';
+import {RecordDetailModal, type DetailModalTarget} from './RecordDetailModal.tsx';
+import {formatDateTimeAr, formatFileSize, formatRawStatus, type AuthUser, type Entity, type MemoRecord, type Person, type PersonDocument, type RegistryEvent, type Attachment, type RawItem} from '../types.ts';
 import {formatDualDate, getExpiryStatus} from '../lib/dateHijri.ts';
 
 interface SearchResultPerson {
@@ -16,15 +17,19 @@ interface SearchResultPerson {
 interface SearchAndDossierViewProps {
   user?: AuthUser;
   selectedPersonId: string | null;
+  initialSearch?: {q: string; nonce: number} | null;
   onSelectPerson: (id: string | null) => void;
   onOpenRawReview: (rawItemId: string) => void;
+  onDataChanged?: () => void;
 }
 
 export function SearchAndDossierView({
   user,
   selectedPersonId,
+  initialSearch,
   onSelectPerson,
   onOpenRawReview,
+  onDataChanged,
 }: SearchAndDossierViewProps) {
   const canWrite = user?.role === 'admin' || user?.role === 'data_entry';
   const isAdmin = user?.role === 'admin';
@@ -40,7 +45,12 @@ export function SearchAndDossierView({
   const [searching, setSearching] = useState(false);
   const [persons, setPersons] = useState<SearchResultPerson[]>([]);
   const [events, setEvents] = useState<RegistryEvent[]>([]);
+  const [memos, setMemos] = useState<MemoRecord[]>([]);
+  const [matchedEntities, setMatchedEntities] = useState<Entity[]>([]);
+  const [matchedRaw, setMatchedRaw] = useState<RawItem[]>([]);
+  const [matchedAttachments, setMatchedAttachments] = useState<Attachment[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
+  const [detailTarget, setDetailTarget] = useState<DetailModalTarget | null>(null);
 
   const [dossier, setDossier] = useState<{
     person: Person;
@@ -48,6 +58,7 @@ export function SearchAndDossierView({
     documents?: PersonDocument[];
     attachments: Attachment[];
     raw_sources: RawItem[];
+    memos?: MemoRecord[];
   } | null>(null);
   const [dossierLoading, setDossierLoading] = useState(false);
   const [attUploading, setAttUploading] = useState(false);
@@ -75,6 +86,7 @@ export function SearchAndDossierView({
       documents?: PersonDocument[];
       attachments: Attachment[];
       raw_sources: RawItem[];
+      memos?: MemoRecord[];
     }>(`/api/persons/${selectedPersonId}`)
       .then((res) => setDossier(res))
       .catch(() => setDossier(null));
@@ -158,8 +170,19 @@ export function SearchAndDossierView({
     apiRequest<{entities: Entity[]}>('/api/entities')
       .then((res) => setEntities(res.entities))
       .catch(() => undefined);
-    void runSearch('');
+    if (initialSearch) {
+      setQuery(initialSearch.q);
+      void runSearch(initialSearch.q);
+    } else {
+      void runSearch('');
+    }
   }, []);
+
+  useEffect(() => {
+    if (!initialSearch) return;
+    setQuery(initialSearch.q);
+    void runSearch(initialSearch.q);
+  }, [initialSearch?.nonce]);
 
   useEffect(() => {
     if (!selectedPersonId) {
@@ -176,6 +199,7 @@ export function SearchAndDossierView({
       documents?: PersonDocument[];
       attachments: Attachment[];
       raw_sources: RawItem[];
+      memos?: MemoRecord[];
     }>(`/api/persons/${selectedPersonId}`)
       .then((res) => setDossier(res))
       .catch(() => setDossier(null))
@@ -194,11 +218,20 @@ export function SearchAndDossierView({
     if (dateTo) params.set('date_to', dateTo);
 
     try {
-      const res = await apiRequest<{persons: SearchResultPerson[]; events: RegistryEvent[]}>(
-        `/api/search?${params.toString()}`
-      );
-      setPersons(res.persons);
-      setEvents(res.events);
+      const res = await apiRequest<{
+        persons: SearchResultPerson[];
+        events: RegistryEvent[];
+        memos?: MemoRecord[];
+        entities?: Entity[];
+        raw_items?: RawItem[];
+        attachments?: Attachment[];
+      }>(`/api/search?${params.toString()}`);
+      setPersons(res.persons || []);
+      setEvents(res.events || []);
+      setMemos(res.memos || []);
+      setMatchedEntities(res.entities || []);
+      setMatchedRaw(res.raw_items || []);
+      setMatchedAttachments(res.attachments || []);
       setHasSearched(true);
     } finally {
       setSearching(false);
@@ -240,7 +273,7 @@ export function SearchAndDossierView({
       );
     }
 
-    const {person, events: pEvents, documents = [], attachments, raw_sources} = dossier;
+    const {person, events: pEvents, documents = [], attachments, raw_sources, memos: pMemos = []} = dossier;
     return (
       <div className="space-y-6 print-page">
         <div className="flex flex-wrap items-center justify-between gap-3 no-print">
@@ -253,6 +286,16 @@ export function SearchAndDossierView({
             <span>العودة إلى نتائج البحث</span>
           </button>
           <div className="flex flex-wrap items-center gap-2">
+            {canWrite && (
+              <button
+                type="button"
+                onClick={() => setDetailTarget({kind: 'person', id: person.id, record: person})}
+                className="flex items-center gap-1.5 rounded-md border border-[#16243E] bg-white px-3 py-2 text-xs font-medium text-[#16243E] hover:bg-[#EFEAE0] cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                <span>تعديل بيانات الشخص</span>
+              </button>
+            )}
             {isAdmin && (
               confirmTrash ? (
                 <div className="flex items-center gap-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-1.5 text-xs">
@@ -594,12 +637,16 @@ export function SearchAndDossierView({
                   {pEvents.map((ev) => {
                     const dd = formatDualDate(ev.event_date);
                     return (
-                      <tr key={ev.id} className="hover:bg-[#F7F4EE]/50">
+                      <tr
+                        key={ev.id}
+                        onClick={() => setDetailTarget({kind: 'event', id: ev.id, record: ev})}
+                        className="hover:bg-[#F7F4EE]/70 cursor-pointer"
+                      >
                         <td className="px-5 py-3 whitespace-nowrap">
                           <div className="font-mono tabular-nums text-[#16243E]">{dd.gregorian}</div>
                           {dd.hijri && <div className="text-[11px] text-[#6F7785]">{dd.hijri}</div>}
                         </td>
-                        <td className="px-5 py-3 font-medium text-[#16243E]">{ev.event_type}</td>
+                        <td className="px-5 py-3 font-medium text-[#16243E] underline-offset-2 hover:underline">{ev.event_type}</td>
                         <td className="px-5 py-3 text-[#525B6B]">{ev.entity_name || '—'}</td>
                         <td className="px-5 py-3 font-mono ltr-inline text-right text-[#525B6B]">{ev.reference_number || '—'}</td>
                         <td className="px-5 py-3 text-xs text-[#16243E]">{ev.status}</td>
@@ -609,6 +656,40 @@ export function SearchAndDossierView({
                   })}
                 </tbody>
               </table>
+            </div>
+          )}
+        </section>
+
+        {/* Linked Memos & Letters */}
+        <section className="rounded-lg border border-[#E3DDD1] bg-white">
+          <div className="px-6 py-4 border-b border-[#E3DDD1] flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-[#16243E] flex items-center gap-2">
+              <FileSignature className="w-4 h-4" />
+              <span>المذكرات والخطابات والطلبات المرتبطة ({pMemos.length})</span>
+            </h2>
+          </div>
+          {pMemos.length === 0 ? (
+            <div className="px-6 py-6 text-xs text-[#6F7785] text-center">لا توجد مذكرات أو خطابات مرتبطة بهذا الشخص بعد.</div>
+          ) : (
+            <div className="divide-y divide-[#E3DDD1]">
+              {pMemos.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setDetailTarget({kind: 'memo', id: m.id, record: m})}
+                  className="w-full px-6 py-3.5 flex flex-wrap items-center justify-between gap-2 text-right hover:bg-[#F7F4EE]/60 cursor-pointer"
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-[#16243E]">{m.title}</div>
+                    <div className="text-xs text-[#6F7785] mt-0.5">
+                      {m.memo_type} · {m.direction} {m.reference_number ? `· رقم ${m.reference_number}` : ''} {m.memo_date ? `· ${m.memo_date}` : ''}
+                    </div>
+                  </div>
+                  <span className="text-xs px-2 py-0.5 rounded border border-[#E3DDD1] bg-[#FAF8F4] text-[#16243E]">
+                    {m.status}
+                  </span>
+                </button>
+              ))}
             </div>
           )}
         </section>
@@ -730,6 +811,18 @@ export function SearchAndDossierView({
             )}
           </section>
         </div>
+
+        <RecordDetailModal
+          target={detailTarget}
+          user={user}
+          onClose={() => setDetailTarget(null)}
+          onChanged={() => {
+            reloadDossier();
+            onDataChanged?.();
+          }}
+          onOpenPerson={(pid) => onSelectPerson(pid)}
+          onOpenRawReview={onOpenRawReview}
+        />
       </div>
     );
   }
@@ -897,19 +990,26 @@ export function SearchAndDossierView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E3DDD1]">
-                {events.slice(0, 20).map((ev) => (
-                  <tr key={ev.id} className="hover:bg-[#F7F4EE]/50">
+                {events.slice(0, 25).map((ev) => (
+                  <tr
+                    key={ev.id}
+                    onClick={() => setDetailTarget({kind: 'event', id: ev.id, record: ev})}
+                    className="hover:bg-[#F7F4EE]/70 cursor-pointer"
+                  >
                     <td className="px-4 py-2.5 font-mono tabular-nums whitespace-nowrap">{ev.event_date}</td>
                     <td className="px-4 py-2.5">
                       <button
                         type="button"
-                        onClick={() => onSelectPerson(ev.person_id)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectPerson(ev.person_id);
+                        }}
                         className="font-medium text-[#16243E] hover:underline cursor-pointer"
                       >
                         {ev.full_name_ar || ev.full_name_en}
                       </button>
                     </td>
-                    <td className="px-4 py-2.5 text-[#525B6B]">{ev.event_type}</td>
+                    <td className="px-4 py-2.5 text-[#525B6B] font-medium">{ev.event_type}</td>
                     <td className="px-4 py-2.5 text-[#525B6B]">{ev.entity_name || '—'}</td>
                     <td className="px-4 py-2.5 font-mono ltr-inline text-right text-[#525B6B]">{ev.reference_number || '—'}</td>
                   </tr>
@@ -919,6 +1019,150 @@ export function SearchAndDossierView({
           </div>
         </section>
       )}
+
+      {/* Matching Memos / Letters / Requests */}
+      {memos.length > 0 && (
+        <section className="rounded-lg border border-[#E3DDD1] bg-white overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-[#E3DDD1] flex items-center gap-2">
+            <FileSignature className="w-4 h-4 text-[#16243E]" />
+            <h3 className="text-sm font-semibold text-[#16243E]">
+              المذكرات والخطابات والطلبات (<span className="font-mono tabular-nums">{memos.length}</span>)
+            </h3>
+          </div>
+          <div className="divide-y divide-[#E3DDD1]">
+            {memos.map((m) => (
+              <div
+                key={m.id}
+                onClick={() => setDetailTarget({kind: 'memo', id: m.id, record: m})}
+                className="px-5 py-3.5 hover:bg-[#F7F4EE]/70 cursor-pointer flex flex-wrap items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-[#16243E]">{m.title}</div>
+                  <div className="text-xs text-[#6F7785] mt-0.5">
+                    {m.memo_type} · {m.direction} {m.reference_number ? `· رقم ${m.reference_number}` : ''} {m.entity_name ? `· ${m.entity_name}` : ''} {m.memo_date ? `· ${m.memo_date}` : ''}
+                  </div>
+                  {m.linked_persons && m.linked_persons.length > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {m.linked_persons.slice(0, 5).map((lp) => (
+                        <button
+                          key={lp.id}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectPerson(lp.id);
+                          }}
+                          className="text-[11px] bg-[#EFEAE0] text-[#16243E] px-2 py-0.5 rounded hover:underline cursor-pointer"
+                        >
+                          {lp.full_name_ar || lp.full_name_en}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <span className="text-xs px-2 py-0.5 rounded border border-[#E3DDD1] bg-[#FAF8F4] text-[#16243E]">
+                  {m.status}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Matching Entities */}
+      {matchedEntities.length > 0 && query.trim() && (
+        <section className="rounded-lg border border-[#E3DDD1] bg-white overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-[#E3DDD1] flex items-center gap-2">
+            <Building2 className="w-4 h-4 text-[#16243E]" />
+            <h3 className="text-sm font-semibold text-[#16243E]">
+              الجهات المطابقة (<span className="font-mono tabular-nums">{matchedEntities.length}</span>)
+            </h3>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-4">
+            {matchedEntities.map((en) => (
+              <div key={en.id} className="rounded border border-[#E3DDD1] bg-[#FAF8F4] p-3 text-xs">
+                <div className="font-bold text-[#16243E]">{en.name}</div>
+                <div className="text-[#6F7785] mt-0.5">{en.entity_type} · {en.events_count || 0} حدث</div>
+                {en.contact_info && <div className="text-[#525B6B] mt-1">{en.contact_info}</div>}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Matching Raw Items */}
+      {matchedRaw.length > 0 && (
+        <section className="rounded-lg border border-[#E3DDD1] bg-white overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-[#E3DDD1] flex items-center gap-2">
+            <FolderArchive className="w-4 h-4 text-[#16243E]" />
+            <h3 className="text-sm font-semibold text-[#16243E]">
+              الملفات الخام والنصوص المستخرجة (<span className="font-mono tabular-nums">{matchedRaw.length}</span>)
+            </h3>
+          </div>
+          <div className="divide-y divide-[#E3DDD1]">
+            {matchedRaw.map((rf) => (
+              <button
+                key={rf.id}
+                type="button"
+                onClick={() => onOpenRawReview(rf.id)}
+                className="w-full px-5 py-3 flex items-center justify-between gap-2 text-right hover:bg-[#F7F4EE]/60 cursor-pointer"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[#16243E] truncate">{rf.original_filename}</div>
+                  <div className="text-[11px] text-[#6F7785] mt-0.5">
+                    {formatRawStatus(rf.status).label} · {rf.sender_entity_name || rf.relative_path}
+                  </div>
+                </div>
+                <span className="text-xs text-[#16243E] underline shrink-0">فتح</span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Matching Attachments */}
+      {matchedAttachments.length > 0 && (
+        <section className="rounded-lg border border-[#E3DDD1] bg-white overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-[#E3DDD1] flex items-center gap-2">
+            <Paperclip className="w-4 h-4 text-[#16243E]" />
+            <h3 className="text-sm font-semibold text-[#16243E]">
+              المرفقات المطابقة (<span className="font-mono tabular-nums">{matchedAttachments.length}</span>)
+            </h3>
+          </div>
+          <div className="divide-y divide-[#E3DDD1]">
+            {matchedAttachments.map((att) => (
+              <div key={att.id} className="px-5 py-3 flex items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <div className="font-semibold text-[#16243E] truncate">{att.title}</div>
+                  <div className="text-[#6F7785] mt-0.5">
+                    {att.file_type} {att.full_name_ar ? `· ${att.full_name_ar}` : ''}
+                  </div>
+                </div>
+                {att.raw_item_id && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenRawReview(att.raw_item_id!)}
+                    className="text-[#16243E] underline cursor-pointer shrink-0"
+                  >
+                    معاينة
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <RecordDetailModal
+        target={detailTarget}
+        user={user}
+        onClose={() => setDetailTarget(null)}
+        onChanged={() => {
+          void runSearch();
+          onDataChanged?.();
+        }}
+        onOpenPerson={(pid) => onSelectPerson(pid)}
+        onOpenRawReview={onOpenRawReview}
+      />
     </div>
   );
 }

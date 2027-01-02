@@ -16,6 +16,9 @@ import {
   Edit2,
   X,
   Package,
+  Copy,
+  FileJson,
+  Check,
 } from 'lucide-react';
 import {
   apiRequest,
@@ -47,7 +50,7 @@ interface AdminSyncViewProps {
   onConflictsUpdated: () => void;
 }
 
-type AdminTab = 'conflicts' | 'sync' | 'backups' | 'users' | 'audit' | 'dictionary' | 'trash';
+type AdminTab = 'conflicts' | 'sync' | 'backups' | 'diagnostics' | 'users' | 'audit' | 'dictionary' | 'trash';
 
 const FIELD_LABELS: Record<string, string> = {
   full_name_ar: 'الاسم العربي',
@@ -128,6 +131,12 @@ export function AdminSyncView({user, onConflictsUpdated}: AdminSyncViewProps) {
   const [busy, setBusy] = useState(false);
   const [backupProgress, setBackupProgress] = useState<{label: string; ev: TransferProgressEvent} | null>(null);
   const [syncProgress, setSyncProgress] = useState<{label: string; ev: TransferProgressEvent} | null>(null);
+  const [includeRawInBackup, setIncludeRawInBackup] = useState(false);
+  const [autoCommitCleanFiles, setAutoCommitCleanFiles] = useState(true);
+  const [scheduledIncludeRaw, setScheduledIncludeRaw] = useState(false);
+  const [diagReport, setDiagReport] = useState('');
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagCopied, setDiagCopied] = useState(false);
 
   const flash = (type: 'ok' | 'err', text: string) => {
     setNotice({type, text});
@@ -147,17 +156,20 @@ export function AdminSyncView({user, onConflictsUpdated}: AdminSyncViewProps) {
       setLearnedRules(dRes.rules);
 
       if (isAdmin) {
-        const [bRes, uRes, aRes, tRes] = await Promise.all([
+        const [bRes, uRes, aRes, tRes, sRes] = await Promise.all([
           apiRequest<{backups: BackupEntry[]}>('/api/backups'),
           apiRequest<{users: AuthUser[]}>('/api/users'),
           apiRequest<{logs: AuditLog[]}>('/api/audit-logs'),
           apiRequest<{persons: typeof trashPersons; events: typeof trashEvents}>('/api/trash'),
+          apiRequest<{auto_commit_clean_files: boolean; backup_include_raw_files: boolean}>('/api/system/settings'),
         ]);
         setBackups(bRes.backups);
         setUsers(uRes.users);
         setAuditLogs(aRes.logs);
         setTrashPersons(tRes.persons || []);
         setTrashEvents(tRes.events || []);
+        setAutoCommitCleanFiles(Boolean(sRes.auto_commit_clean_files));
+        setScheduledIncludeRaw(Boolean(sRes.backup_include_raw_files));
       }
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'تعذر تحميل إعدادات النظام');
@@ -223,16 +235,100 @@ export function AdminSyncView({user, onConflictsUpdated}: AdminSyncViewProps) {
     }
   };
 
+  const handleSaveSystemSettings = async (nextAutoCommit: boolean, nextScheduledRaw: boolean) => {
+    try {
+      const updated = await apiRequest<{auto_commit_clean_files: boolean; backup_include_raw_files: boolean}>(
+        '/api/system/settings',
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            auto_commit_clean_files: nextAutoCommit,
+            backup_include_raw_files: nextScheduledRaw,
+          }),
+        }
+      );
+      setAutoCommitCleanFiles(Boolean(updated.auto_commit_clean_files));
+      setScheduledIncludeRaw(Boolean(updated.backup_include_raw_files));
+      flash('ok', 'تم حفظ إعدادات النظام بنجاح.');
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'تعذر حفظ الإعدادات');
+    }
+  };
+
+  const handleGenerateDiagnostics = async () => {
+    setDiagLoading(true);
+    setDiagCopied(false);
+    try {
+      const report = await apiRequest<Record<string, unknown>>('/api/system/diagnostics-report');
+      setDiagReport(JSON.stringify(report, null, 2));
+      flash('ok', 'تم توليد التقرير التقني المجهول بنجاح (بدون أي أسماء أو أرقام جوازات).');
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'تعذر توليد تقرير التشخيص');
+    } finally {
+      setDiagLoading(false);
+    }
+  };
+
+  const handleCopyDiagnostics = async () => {
+    if (!diagReport) return;
+    try {
+      await navigator.clipboard.writeText(diagReport);
+      setDiagCopied(true);
+      flash('ok', 'تم نسخ التقرير المجهول إلى الحافظة.');
+      setTimeout(() => setDiagCopied(false), 3000);
+    } catch {
+      flash('err', 'تعذر النسخ التلقائي — يمكنك التحديد والنسخ من المربع مباشرة.');
+    }
+  };
+
+  const handleDownloadDiagnostics = () => {
+    if (!diagReport) return;
+    const blob = new Blob([diagReport], {type: 'application/json;charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `diagnostics-report-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleCreateBackup = async () => {
     setBusy(true);
-    const label = 'إنشاء نسخة احتياطية كاملة (ZIP)';
-    const trId = startTransfer({label, kind: 'backup', progress: null, detail: 'جارٍ ضغط قاعدة البيانات ومخزن الخام وحساب SHA-256...'});
-    setBackupProgress({label, ev: {id: trId, progress: null, loaded: 0, total: 0, status: 'processing', detail: 'جارٍ ضغط قاعدة البيانات ومخزن الخام...'}});
+    const label = includeRawInBackup
+      ? 'إنشاء نسخة احتياطية كاملة (قاعدة + ملفات خام)'
+      : 'إنشاء نسخة احتياطية لقاعدة البيانات وفهرس الملفات';
+    const trId = startTransfer({
+      label,
+      kind: 'backup',
+      progress: null,
+      detail: includeRawInBackup
+        ? 'جارٍ ضغط قاعدة البيانات ومخزن الخام وحساب SHA-256...'
+        : 'جارٍ حفظ قاعدة البيانات وفهرس المسارات وحساب SHA-256...',
+    });
+    setBackupProgress({
+      label,
+      ev: {
+        id: trId,
+        progress: null,
+        loaded: 0,
+        total: 0,
+        status: 'processing',
+        detail: includeRawInBackup ? 'جارٍ ضغط قاعدة البيانات ومخزن الخام...' : 'جارٍ حفظ قاعدة البيانات وفهرس المسارات...',
+      },
+    });
     try {
-      await apiRequest('/api/backups/create', {method: 'POST'});
+      await apiRequest('/api/backups/create', {
+        method: 'POST',
+        body: JSON.stringify({include_raw_files: includeRawInBackup}),
+      });
       completeTransfer(trId, 'تم إنشاء النسخة الاحتياطية بنجاح');
       setBackupProgress({label, ev: {id: trId, progress: 100, loaded: 0, total: 0, status: 'done', detail: 'تم إنشاء النسخة الاحتياطية وحساب بصمة SHA-256'}});
-      flash('ok', 'تم إنشاء نسخة احتياطية كاملة تشمل قاعدة البيانات ومخزن البيانات الخام وبصمة SHA-256.');
+      flash(
+        'ok',
+        includeRawInBackup
+          ? 'تم إنشاء نسخة احتياطية كاملة تشمل قاعدة البيانات ومخزن البيانات الخام وبصمة SHA-256.'
+          : 'تم إنشاء نسخة احتياطية خفيفة لقاعدة البيانات وفهرس الملفات فقط (الملفات الخام بقيت في مسارها الأصلي).'
+      );
       await loadData();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'فشل إنشاء النسخة';
@@ -529,6 +625,7 @@ export function AdminSyncView({user, onConflictsUpdated}: AdminSyncViewProps) {
             ...(isAdmin
               ? [
                   ['backups', 'النسخ الاحتياطي', HardDrive],
+                  ['diagnostics', 'التشخيص المجهول', FileJson],
                   ['users', 'المستخدمون', Shield],
                   ['audit', 'سجل التدقيق', Shield],
                   ['trash', `سلة المحذوفات (${trashPersons.length + trashEvents.length})`, Trash2],
@@ -771,27 +868,86 @@ export function AdminSyncView({user, onConflictsUpdated}: AdminSyncViewProps) {
       {/* Backups & Safe Restore Tab */}
       {tab === 'backups' && isAdmin && (
         <div className="space-y-4">
-          <div className="rounded-lg border border-[#E3DDD1] bg-white p-5 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="text-sm font-bold text-[#16243E]">النسخ الاحتياطي الكامل (قاعدة البيانات + مخزن الخام + SHA-256)</h3>
-              <p className="text-xs text-[#525B6B] mt-0.5">
-                النسخ المجدول التلقائي: كل <span className="font-mono">{netInfo?.backup_interval_hours || 24}</span> ساعة · تُحفظ بصمة تحقق لكل نسخة ونسخة أمان مسبقة قبل أي استعادة.
-              </p>
+          <div className="rounded-lg border border-[#E3DDD1] bg-white p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-[#16243E]">النسخ الاحتياطي (قاعدة البيانات + فهرس الملفات + SHA-256)</h3>
+                <p className="text-xs text-[#525B6B] mt-0.5">
+                  الوضع الافتراضي يحفظ <strong>قاعدة البيانات وفهرس مسارات الملفات فقط</strong> دون تكرار الملفات الخام · النسخ التلقائي كل{' '}
+                  <span className="font-mono">{netInfo?.backup_interval_hours || 24}</span> ساعة.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleCreateBackup()}
+                  className="flex items-center gap-1.5 rounded-md bg-[#16243E] px-4 py-2 text-xs font-medium text-white hover:bg-[#0F1A2E] disabled:opacity-60 cursor-pointer"
+                >
+                  <HardDrive className="w-3.5 h-3.5" />
+                  <span>{busy ? 'جارٍ التنفيذ...' : includeRawInBackup ? 'إنشاء نسخة كاملة (مع الملفات)' : 'إنشاء نسخة قاعدة البيانات فقط'}</span>
+                </button>
+                <label className="flex items-center gap-1.5 rounded-md border border-[#C9C0AF] px-3.5 py-2 text-xs font-medium text-[#16243E] hover:bg-[#EFEAE0] cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>استعادة من ملف ZIP</span>
+                  <input type="file" accept=".zip" onChange={(e) => void handleUploadRestore(e)} className="hidden" />
+                </label>
+              </div>
             </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleCreateBackup()}
-                className="flex items-center gap-1.5 rounded-md bg-[#16243E] px-4 py-2 text-xs font-medium text-white hover:bg-[#0F1A2E] disabled:opacity-60 cursor-pointer"
-              >
-                <HardDrive className="w-3.5 h-3.5" />
-                <span>{busy ? 'جارٍ التنفيذ...' : 'إنشاء نسخة احتياطية الآن'}</span>
-              </button>
-              <label className="flex items-center gap-1.5 rounded-md border border-[#C9C0AF] px-3.5 py-2 text-xs font-medium text-[#16243E] hover:bg-[#EFEAE0] cursor-pointer">
-                <Upload className="w-3.5 h-3.5" />
-                <span>استعادة من ملف ZIP</span>
-                <input type="file" accept=".zip" onChange={(e) => void handleUploadRestore(e)} className="hidden" />
+
+            {netInfo && (
+              <div className="rounded-md bg-[#F7F4EE] border border-[#E3DDD1] px-3.5 py-2.5 text-[11px] text-[#525B6B] space-y-1">
+                <div>
+                  <strong className="text-[#16243E]">مسار حفظ الملفات الخام (يبقى في مكانه):</strong>{' '}
+                  <span className="font-mono ltr-inline">{netInfo.raw_vault_dir}</span>
+                </div>
+                <div>
+                  <strong className="text-[#16243E]">مسار النسخ الاحتياطية:</strong>{' '}
+                  <span className="font-mono ltr-inline">{netInfo.backups_dir}</span>
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+              <label className="flex items-start gap-2.5 rounded-md border border-[#E3DDD1] px-3 py-2.5 text-xs cursor-pointer hover:bg-[#F7F4EE]/60">
+                <input
+                  type="checkbox"
+                  checked={includeRawInBackup}
+                  onChange={(e) => setIncludeRawInBackup(e.target.checked)}
+                  className="mt-0.5 rounded border-[#C9C0AF]"
+                />
+                <span>
+                  <strong className="text-[#16243E]">تضمين ملفات مخزن الخام في النسخة اليدوية الحالية</strong>
+                  <span className="block text-[11px] text-[#6F7785]">غير مستحسن عند كبر حجم الملفات — الملفات محفوظة أصلاً في مسارها المحدد.</span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 rounded-md border border-[#E3DDD1] px-3 py-2.5 text-xs cursor-pointer hover:bg-[#F7F4EE]/60">
+                <input
+                  type="checkbox"
+                  checked={scheduledIncludeRaw}
+                  onChange={(e) => void handleSaveSystemSettings(autoCommitCleanFiles, e.target.checked)}
+                  className="mt-0.5 rounded border-[#C9C0AF]"
+                />
+                <span>
+                  <strong className="text-[#16243E]">تضمين الملفات الخام في النسخ التلقائي المجدول</strong>
+                  <span className="block text-[11px] text-[#6F7785]">الافتراضي: مغلق (قاعدة البيانات فقط لتوفير مساحة الهاتف/القرص).</span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 rounded-md border border-[#E3DDD1] px-3 py-2.5 text-xs cursor-pointer hover:bg-[#F7F4EE]/60 md:col-span-2">
+                <input
+                  type="checkbox"
+                  checked={autoCommitCleanFiles}
+                  onChange={(e) => void handleSaveSystemSettings(e.target.checked, scheduledIncludeRaw)}
+                  className="mt-0.5 rounded border-[#C9C0AF]"
+                />
+                <span>
+                  <strong className="text-[#16243E]">الاعتماد التلقائي للملفات والصفوف السليمة فقط</strong>
+                  <span className="block text-[11px] text-[#6F7785]">
+                    عند التفعيل: تُضاف البيانات السليمة الخالية من التنبيهات والأخطاء تلقائياً إلى السجل، ولا يبقى في قائمة المراجعة إلا الصفوف أو الملفات التي تحتاج توجيهاً أو مراجعة.
+                  </span>
+                </span>
               </label>
             </div>
           </div>
@@ -890,6 +1046,75 @@ export function AdminSyncView({user, onConflictsUpdated}: AdminSyncViewProps) {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Anonymous Technical Diagnostics Report Tab */}
+      {tab === 'diagnostics' && isAdmin && (
+        <div className="rounded-lg border border-[#E3DDD1] bg-white p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <h3 className="text-sm font-bold text-[#16243E] flex items-center gap-2">
+                <FileJson className="w-4 h-4" />
+                <span>تقرير التشخيص التقني المجهول (لتحسين الحقول وOCR وMRZ)</span>
+              </h3>
+              <p className="text-xs text-[#525B6B]">
+                بما أن النظام يعمل بدون إنترنت على جهازك، يمكنك توليد هذا التقرير المجهول ونسخه أو تنزيله لإرساله عند تطوير النظام.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={diagLoading}
+                onClick={() => void handleGenerateDiagnostics()}
+                className="flex items-center gap-1.5 rounded-md bg-[#16243E] px-4 py-2 text-xs font-medium text-white hover:bg-[#0F1A2E] disabled:opacity-60 cursor-pointer"
+              >
+                <FileJson className="w-3.5 h-3.5" />
+                <span>{diagLoading ? 'جارٍ التوليد...' : 'توليد التقرير المجهول'}</span>
+              </button>
+              {diagReport && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyDiagnostics()}
+                    className="flex items-center gap-1.5 rounded-md border border-[#16243E] px-3.5 py-2 text-xs font-medium text-[#16243E] hover:bg-[#EFEAE0] cursor-pointer"
+                  >
+                    {diagCopied ? <Check className="w-3.5 h-3.5 text-[#166534]" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{diagCopied ? 'تم النسخ' : 'نسخ التقرير'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadDiagnostics}
+                    className="flex items-center gap-1.5 rounded-md border border-[#C9C0AF] px-3.5 py-2 text-xs font-medium text-[#16243E] hover:bg-[#EFEAE0] cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>تنزيل JSON</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-md border border-[#BBF7D0] bg-[#ECFDF3] px-3.5 py-2.5 text-xs text-[#166534] flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>
+              <strong>آمن للنسخ والمشاركة:</strong> لا يحتوي هذا التقرير على أي أسماء أو أرقام جوازات أو نصوص ملفات أو قيم خلايا أو أسماء ملفات — فقط إحصاءات تقنية وأسماء رؤوس الأعمدة غير المتعرَّف عليها.
+            </span>
+          </div>
+
+          {diagReport ? (
+            <textarea
+              readOnly
+              value={diagReport}
+              rows={18}
+              dir="ltr"
+              className="w-full rounded-md border border-[#C9C0AF] bg-[#F7F4EE]/70 p-3 font-mono text-[11px] text-[#16243E]"
+            />
+          ) : (
+            <div className="rounded-md border border-dashed border-[#C9C0AF] bg-[#F7F4EE]/50 py-10 text-center text-xs text-[#6F7785]">
+              اضغط «توليد التقرير المجهول» لعرض إحصاءات Tesseract وMRZ والأقسام وأسماء الأعمدة غير المتعرَّف عليها.
+            </div>
+          )}
         </div>
       )}
 

@@ -33,6 +33,8 @@ export function RawVaultView({user, onOpenReview}: RawVaultViewProps) {
     original_filename: string;
     duplicate_of?: {id: string; original_filename: string; received_at: string} | null;
     queued?: boolean;
+    status?: string;
+    processing_notes?: string;
   }>>([]);
   const [error, setError] = useState('');
 
@@ -113,6 +115,8 @@ export function RawVaultView({user, onOpenReview}: RawVaultViewProps) {
             id: String(u.id || ''),
             original_filename: String(u.original_filename || ''),
             duplicate_of: (u.duplicate_of as {id: string; original_filename: string; received_at: string} | null) || null,
+            status: u.status ? String(u.status) : undefined,
+            processing_notes: u.processing_notes ? String(u.processing_notes) : undefined,
           }))
         );
       }
@@ -307,10 +311,14 @@ export function RawVaultView({user, onOpenReview}: RawVaultViewProps) {
                         ? 'حُفظ محلياً في طابور الانتظار وسيُرفع عند عودة الشبكة'
                         : u.duplicate_of
                         ? `هذا الملف مستلم من قبل بتاريخ ${formatDateTimeAr(u.duplicate_of.received_at)} ولم يُعالج تلقائياً`
+                        : u.status === 'processed'
+                        ? u.processing_notes || 'تم الاعتماد التلقائي بالكامل وحفظ البيانات السليمة مباشرة في السجل'
+                        : u.processing_notes
+                        ? u.processing_notes
                         : 'تم الحفظ في مخزن الخام وتجهيزه لشاشة المراجعة'}
                     </span>
                   </div>
-                  {u.id && !u.queued && (
+                  {u.id && !u.queued && u.status !== 'processed' && (
                     <button
                       type="button"
                       onClick={() => {
@@ -326,6 +334,9 @@ export function RawVaultView({user, onOpenReview}: RawVaultViewProps) {
                     >
                       {u.duplicate_of ? 'إعادة المعالجة بأمري' : 'فتح شاشة المراجعة'}
                     </button>
+                  )}
+                  {u.id && !u.queued && u.status === 'processed' && (
+                    <span className="font-semibold whitespace-nowrap">معتمد تلقائياً</span>
                   )}
                 </div>
               ))}

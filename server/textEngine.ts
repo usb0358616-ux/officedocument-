@@ -261,17 +261,8 @@ export function suggestArabicOcrAndDictionaryCorrections(
       }
     }
 
-    if (!foundExact && normTok.length >= 3) {
-      for (const entry of dict) {
-        const canNorm = normalizeArabic(entry.arabic_canonical);
-        if (Math.abs(canNorm.length - normTok.length) <= 1 && levenshtein(normTok, canNorm) === 1) {
-          replacedTokens[i] = entry.arabic_canonical;
-          changed = true;
-          reasons.push(`اسم قريب بحرف واحد: «${tok}» → «${entry.arabic_canonical}»`);
-          break;
-        }
-      }
-    }
+    // Keep exact canonical and known OCR-variant matches only; do NOT replace distinct Arabic names by 1-edit distance
+    // (e.g. محمود≠محمد، محسن≠حسن، عمار≠عمر، سعد≠سعيد، جميل≠جمال).
   }
 
   if (changed) {
@@ -400,6 +391,33 @@ const ARABIC_MONTHS: Record<string, number> = {
   'كانون الأول': 12,
 };
 
+const ENGLISH_MONTHS: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
 export interface ParsedDateResult {
   iso: string;
   valid: boolean;
@@ -487,14 +505,48 @@ export function parseAndValidateDate(
     }
   }
 
-  // 2-digit year DD/MM/YY
+  // DD-MMM-YY or DD-MMM-YYYY or DD MMM YYYY (e.g. 05-Oct-26, 26 Oct 2026)
+  if (!y) {
+    match = s.match(/^(\d{1,2})[\-\s\/]([A-Za-z]{3,9})[\-\s\/](\d{2,4})$/);
+    if (match) {
+      const mNum = ENGLISH_MONTHS[match[2].toLowerCase()];
+      if (mNum) {
+        d = Number(match[1]);
+        m = mNum;
+        const yr = Number(match[3]);
+        y = yr < 100 ? (yr >= 40 ? 1900 + yr : 2000 + yr) : yr;
+      }
+    }
+  }
+
+  // Weekday, Month DD, YYYY or Month DD, YYYY (e.g. Tuesday, January 01, 2002)
+  if (!y) {
+    match = s.match(/^(?:[A-Za-z]+,?\s+)?([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})$/);
+    if (match) {
+      const mNum = ENGLISH_MONTHS[match[1].toLowerCase()];
+      if (mNum) {
+        m = mNum;
+        d = Number(match[2]);
+        y = Number(match[3]);
+      }
+    }
+  }
+
+  // 2-digit year DD/MM/YY (or unambiguous MM/DD/YY when 2nd number > 12)
   if (!y) {
     match = s.match(/^(\d{1,2})[\-\/.](\d{1,2})[\-\/.](\d{2})$/);
     if (match) {
-      d = Number(match[1]);
-      m = Number(match[2]);
+      const a = Number(match[1]);
+      const b = Number(match[2]);
       const yy = Number(match[3]);
       y = yy >= 40 ? 1900 + yy : 2000 + yy;
+      if (b > 12 && a <= 12) {
+        m = a;
+        d = b;
+      } else {
+        d = a;
+        m = b;
+      }
     }
   }
 
@@ -609,26 +661,41 @@ export function parseMrzFromText(text: string): MrzParseResult | null {
   const rawLines = text
     .toUpperCase()
     .split(/\r?\n/)
-    .map((l) => l.replace(/[^A-Z0-9<]/g, '').trim())
-    .filter((l) => l.length >= 30);
+    .map((l) =>
+      l
+        .replace(/[«»‹›《》〈〉]/g, '<')
+        .replace(/\s+/g, '')
+        .replace(/[^A-Z0-9<]/g, '')
+        .trim()
+    )
+    .filter((l) => l.length >= 28);
 
-  // Locate pair of consecutive TD3-like lines (44 chars)
+  const alignLine1 = (raw: string): string => {
+    const m = raw.match(/(P<|P[A-Z]|V<|V[A-Z]|I<|A<|C<)[A-Z0-9<]{25,}/);
+    const aligned = m ? m[0] : raw;
+    return aligned.padEnd(44, '<').slice(0, 44);
+  };
+
+  // Locate pair of consecutive TD3/MRV-A lines (44 chars)
   let line1 = '';
   let line2 = '';
   for (let i = 0; i < rawLines.length - 1; i++) {
     const a = rawLines[i];
     const b = rawLines[i + 1];
-    if (a.includes('<<') && a.length >= 38 && b.length >= 38) {
-      line1 = a.padEnd(44, '<').slice(0, 44);
-      line2 = b.padEnd(44, '<').slice(0, 44);
+    if ((a.includes('<<') || a.includes('<')) && /^[A-Z0-9<]*[PVIAC][A-Z<]/.test(a) && a.length >= 34 && b.length >= 34) {
+      line1 = alignLine1(a);
+      // Strip leading OCR border garbage on line 2 if it exceeded 44 chars
+      const bClean = b.length > 44 ? b.slice(b.length - 44) : b;
+      line2 = bClean.padEnd(44, '<').slice(0, 44);
       break;
     }
   }
   if (!line1) {
-    const pIdx = rawLines.findIndex((l) => l.startsWith('P') && l.includes('<') && l.length >= 36);
+    const pIdx = rawLines.findIndex((l) => (l.includes('P<') || l.includes('V<')) && l.includes('<') && l.length >= 32);
     if (pIdx >= 0 && rawLines[pIdx + 1]) {
-      line1 = rawLines[pIdx].padEnd(44, '<').slice(0, 44);
-      line2 = rawLines[pIdx + 1].padEnd(44, '<').slice(0, 44);
+      line1 = alignLine1(rawLines[pIdx]);
+      const b = rawLines[pIdx + 1];
+      line2 = (b.length > 44 ? b.slice(b.length - 44) : b).padEnd(44, '<').slice(0, 44);
     }
   }
   if (!line1 || !line2) return null;
@@ -771,3 +838,62 @@ export function extractStructuredHighlights(
     entities: Array.from(new Set(matchedEntities)).slice(0, 15),
   };
 }
+
+export function cleanArabicOcrLines(rawArabic: string): string {
+  const lines = (rawArabic || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const kept: string[] = [];
+  for (const line of lines) {
+    const arCount = (line.match(/[\u0600-\u06FF]/g) || []).length;
+    const digitCount = (line.match(/[0-9٠-٩]/g) || []).length;
+    const totalAlphaNum = arCount + digitCount + (line.match(/[A-Za-z]/g) || []).length;
+    if (totalAlphaNum === 0) continue;
+    // Keep lines with meaningful Arabic or structured dates/references
+    if (arCount >= 2 || (arCount >= 1 && arCount / totalAlphaNum >= 0.4) || /\d{2,4}[\/\-]\d{1,2}[\/\-]\d{1,4}/.test(line)) {
+      kept.push(line);
+    }
+  }
+  return kept.join('\n').trim();
+}
+
+export function cleanEnglishOcrLines(rawEnglish: string): string {
+  const lines = (rawEnglish || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const kept: string[] = [];
+  for (const line of lines) {
+    const enChars = (line.match(/[A-Za-z]/g) || []).length;
+    const digits = (line.match(/\d/g) || []).length;
+    const symNoise = (line.match(/[^A-Za-z0-9\s<.,:\-\/()_@+]/g) || []).length;
+    // Drop pure symbol garbage generated when English OCR tries to read Arabic cursive script
+    if (symNoise > Math.max(2, (enChars + digits) * 0.5)) continue;
+    const hasMrz = line.includes('<<') || /^(P<|V<|I<|A<|C<)[A-Z0-9<]{10,}/i.test(line.replace(/\s+/g, ''));
+    const hasPassportOrCode = /\b[A-Z]{1,2}\d{5,9}\b|\b\d{6,12}\b/i.test(line);
+    const hasDate = /\b(?:\d{4}[\-\/.]\d{1,2}[\-\/.]\d{1,2}|\d{1,2}[\-\/.]\d{1,2}[\-\/.]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4})\b/.test(line);
+    const hasRealWord = /\b[A-Za-z]{3,}\b/.test(line);
+    if (hasMrz || hasPassportOrCode || hasDate || (hasRealWord && enChars >= 4)) {
+      kept.push(line);
+    }
+  }
+  return kept.join('\n').trim();
+}
+
+export function mergeDualLanguageText(rawArabic: string, rawEnglish: string, mrzLines?: string): string {
+  const arClean = cleanArabicOcrLines(rawArabic);
+  const enClean = cleanEnglishOcrLines(rawEnglish);
+  const parts: string[] = [];
+  if (arClean) {
+    parts.push(`=== النص العربي ===\n${arClean}`);
+  }
+  if (enClean) {
+    parts.push(`=== النص الإنجليزي والأرقام ===\n${enClean}`);
+  }
+  if (mrzLines && mrzLines.trim()) {
+    parts.push(`=== سطر MRZ ===\n${mrzLines.trim()}`);
+  }
+  return parts.join('\n\n').trim();
+}
+

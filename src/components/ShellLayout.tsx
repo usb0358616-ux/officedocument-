@@ -24,6 +24,8 @@ import {
   Bus,
   Globe2,
   Lock,
+  Award,
+  FileSignature,
 } from 'lucide-react';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 import {TransferTray} from './TransferTray.tsx';
@@ -42,15 +44,18 @@ interface ShellLayoutProps {
   pendingReviewCount: number;
   pendingConflictsCount: number;
   sectionCounts?: Record<string, number>;
+  onQuickSearch?: (q: string) => void;
   children: React.ReactNode;
 }
 
 const SECTION_ICONS: Record<string, React.ComponentType<{className?: string}>> = {
   sec_marriage: HeartHandshake,
+  sec_naturalization: Award,
   sec_visas: Stamp,
   sec_yemeni_visas: Globe2,
   sec_residencies: IdCard,
   sec_passports: BookMarked,
+  sec_permits_memos: FileSignature,
   sec_violations: ShieldAlert,
   sec_ports: Plane,
   sec_transport: Bus,
@@ -68,10 +73,12 @@ const VIEW_TITLES: Record<AppView, string> = {
   admin: 'الأمان والمزامنة والنسخ',
   guide: 'دليل التشغيل',
   sec_marriage: 'طلبات الزواج',
+  sec_naturalization: 'اكتساب الجنسية',
   sec_visas: 'التأشيرات',
   sec_yemeni_visas: 'تأشيرات اليمنيين',
   sec_residencies: 'الإقامات',
   sec_passports: 'الجوازات',
+  sec_permits_memos: 'التصاريح والمذكرات',
   sec_violations: 'المخالفات والترحيل',
   sec_ports: 'حركة المنافذ',
   sec_transport: 'مكاتب النقل',
@@ -89,9 +96,11 @@ export function ShellLayout({
   pendingReviewCount,
   pendingConflictsCount,
   sectionCounts = {},
+  onQuickSearch,
   children,
 }: ShellLayoutProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [quickQ, setQuickQ] = useState('');
   const {items: transferItems, activeCount, overallProgress} = useTransfers();
 
   const navItems: Array<{id: AppView; label: string; icon: React.ComponentType<{className?: string}>; count?: number}> = [
@@ -321,6 +330,25 @@ export function ShellLayout({
               {VIEW_TITLES[activeView]}
             </h2>
           </div>
+
+          {onQuickSearch && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                onQuickSearch(quickQ);
+              }}
+              className="hidden md:flex items-center flex-1 max-w-sm mx-2 relative"
+            >
+              <Search className="w-3.5 h-3.5 text-[#6F7785] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={quickQ}
+                onChange={(e) => setQuickQ(e.target.value)}
+                placeholder="بحث شامل: اسم، جواز، مذكرة، جهة، ملف..."
+                className="w-full rounded-md border border-[#E3DDD1] bg-[#F7F4EE]/70 pr-8 pl-3 py-1.5 text-xs text-[#16243E] focus:bg-white focus:border-[#16243E]"
+              />
+            </form>
+          )}
 
           <div className="flex items-center gap-2 shrink-0">
             {!isOnline && (

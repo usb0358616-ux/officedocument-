@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import express from 'express';
 import multer from 'multer';
 import * as XLSX from 'xlsx';
@@ -15,10 +17,15 @@ import {
   RAW_VAULT_DIR,
   BACKUPS_DIR,
   TEMP_UPLOADS_DIR,
+  WORKING_DIR,
   writeAuditLog,
   parseJsonSafe,
   appendUniqueId,
+  getSystemSetting,
+  setSystemSetting,
 } from './db.ts';
+
+const execFileAsync = promisify(execFile);
 import {
   hashPassword,
   verifyPassword,
@@ -57,6 +64,10 @@ import {
   checkTesseractCli,
   applyClientOcrResult,
   buildReviewDraft,
+  commitReviewRows,
+  isKnownTabularHeader,
+  renderPdfPagesToImages,
+  type PdfPageOcrSummary,
   type ReviewDraft,
   type ReviewRow,
 } from './processor.ts';
@@ -295,11 +306,13 @@ apiRouter.get('/stats', async (_req, res) => {
   const db = getDb();
   const personsCount = (db.prepare('SELECT COUNT(*) as c FROM persons WHERE deleted_at IS NULL').get() as {c: number}).c;
   const eventsCount = (db.prepare('SELECT COUNT(*) as c FROM events WHERE deleted_at IS NULL').get() as {c: number}).c;
+  const memosCount = (db.prepare('SELECT COUNT(*) as c FROM memos WHERE deleted_at IS NULL').get() as {c: number}).c;
   const entitiesCount = (db.prepare('SELECT COUNT(*) as c FROM entities').get() as {c: number}).c;
   const attachmentsCount = (db.prepare('SELECT COUNT(*) as c FROM attachments').get() as {c: number}).c;
   const trashCount =
     (db.prepare('SELECT COUNT(*) as c FROM persons WHERE deleted_at IS NOT NULL').get() as {c: number}).c +
-    (db.prepare('SELECT COUNT(*) as c FROM events WHERE deleted_at IS NOT NULL').get() as {c: number}).c;
+    (db.prepare('SELECT COUNT(*) as c FROM events WHERE deleted_at IS NOT NULL').get() as {c: number}).c +
+    (db.prepare('SELECT COUNT(*) as c FROM memos WHERE deleted_at IS NOT NULL').get() as {c: number}).c;
   const rawTotal = (db.prepare('SELECT COUNT(*) as c FROM raw_items').get() as {c: number}).c;
   const rawPending = (db.prepare("SELECT COUNT(*) as c FROM raw_items WHERE status IN ('new', 'processing', 'needs_review')").get() as {c: number}).c;
   const rawProcessed = (db.prepare("SELECT COUNT(*) as c FROM raw_items WHERE status = 'processed'").get() as {c: number}).c;
@@ -371,6 +384,7 @@ apiRouter.get('/stats', async (_req, res) => {
     counts: {
       persons: personsCount,
       events: eventsCount,
+      memos: memosCount,
       entities: entitiesCount,
       attachments: attachmentsCount,
       raw_total: rawTotal,
@@ -424,6 +438,275 @@ apiRouter.get('/system/network', async (req, res) => {
     tesseract_cli: tess,
     local_tesseract_js: checkLocalTesseractJsAssets(),
     backup_interval_hours: Number(process.env.BACKUP_INTERVAL_HOURS ?? 24),
+  });
+});
+
+// ---------- System Settings (Auto-Commit & Backup Mode) ----------
+
+apiRouter.get('/system/settings', (_req, res) => {
+  res.json({
+    auto_commit_clean_files: Boolean(getSystemSetting<boolean>('auto_commit_clean_files', true)),
+    backup_include_raw_files: Boolean(getSystemSetting<boolean>('backup_include_raw_files', false)),
+    raw_vault_dir: RAW_VAULT_DIR,
+    backups_dir: BACKUPS_DIR,
+  });
+});
+
+apiRouter.put('/system/settings', requireRole('admin'), (req: AuthedRequest, res) => {
+  const autoCommit =
+    req.body?.auto_commit_clean_files !== undefined
+      ? Boolean(req.body.auto_commit_clean_files)
+      : Boolean(getSystemSetting<boolean>('auto_commit_clean_files', true));
+  const includeRaw =
+    req.body?.backup_include_raw_files !== undefined
+      ? Boolean(req.body.backup_include_raw_files)
+      : Boolean(getSystemSetting<boolean>('backup_include_raw_files', false));
+
+  setSystemSetting('auto_commit_clean_files', autoCommit);
+  setSystemSetting('backup_include_raw_files', includeRaw);
+  writeAuditLog(
+    req.user!.id,
+    req.user!.username,
+    'update',
+    'system_settings',
+    'automation',
+    `تحديث إعدادات النظام: الاعتماد التلقائي=${autoCommit ? 'مفعل' : 'متوقف'}، تضمين الملفات الخام بالنسخ المجدول=${includeRaw ? 'نعم' : 'لا'}`,
+    {auto_commit_clean_files: autoCommit, backup_include_raw_files: includeRaw},
+    getDeviceNameFromReq(req)
+  );
+  res.json({
+    auto_commit_clean_files: autoCommit,
+    backup_include_raw_files: includeRaw,
+    raw_vault_dir: RAW_VAULT_DIR,
+    backups_dir: BACKUPS_DIR,
+  });
+});
+
+// ---------- Strictly Anonymized Technical Diagnostics Report ----------
+
+function looksLikeDataNotHeader(header: string): boolean {
+  const h = header.trim();
+  if (!h || h.length < 2 || h.length > 42) return true;
+  if (h.startsWith('__EMPTY')) return true;
+  if (/\d{5,}/.test(h)) return true; // passport/phone/id number
+  if (/^[A-Z]{1,2}\d{4,}$/i.test(h)) return true; // passport format
+  if (h.split(/\s+/).length > 4) return true; // sentence or full person name
+  if (/[@\/\\:]/.test(h)) return true; // dates, emails, paths
+  return false;
+}
+
+function classifyMrzWarning(w: string): string {
+  const t = w || '';
+  if (t.includes('الجواز')) return 'passport_check_digit_failed';
+  if (t.includes('الميلاد')) return 'dob_check_digit_failed';
+  if (t.includes('الانتهاء')) return 'expiry_check_digit_failed';
+  if (t.includes('الشخصي') || t.includes('الإجمالي') || t.includes('الكلي')) return 'composite_check_digit_failed';
+  return 'other_mrz_warning';
+}
+
+function classifyErrorReason(err: string): string {
+  const t = err || '';
+  if (t.includes('بدون اسم')) return 'missing_name_and_passport';
+  if (t.includes('تاريخ')) return 'invalid_date';
+  if (t.includes('جواز')) return 'passport_error';
+  return 'other_row_error';
+}
+
+apiRouter.get('/system/diagnostics-report', requireRole('admin'), async (_req, res) => {
+  const db = getDb();
+  const tess = await checkTesseractCli();
+  let pdftoppmAvailable = false;
+  try {
+    await execFileAsync('pdftoppm', ['-v'], {timeout: 3000});
+    pdftoppmAvailable = true;
+  } catch {
+    pdftoppmAvailable = false;
+  }
+
+  let dbSizeBytes = 0;
+  try {
+    if (fs.existsSync(DB_PATH)) dbSizeBytes = fs.statSync(DB_PATH).size;
+  } catch {
+    dbSizeBytes = 0;
+  }
+
+  const inc = (map: Record<string, number>, key: string) => {
+    const k = key || 'unknown';
+    map[k] = (map[k] || 0) + 1;
+  };
+
+  const rawRows = db
+    .prepare('SELECT file_extension, status, extracted_text, review_draft_json, mrz_json, duplicate_of_id, relative_path FROM raw_items')
+    .all() as Array<{
+    file_extension: string;
+    status: string;
+    extracted_text: string;
+    review_draft_json: string;
+    mrz_json: string;
+    duplicate_of_id: string | null;
+    relative_path: string;
+  }>;
+
+  const byExt: Record<string, number> = {};
+  const byStatus: Record<string, number> = {};
+  const bySourceKind: Record<string, number> = {};
+  const byOcrEngine: Record<string, number> = {};
+  let emptyExtractedTextCount = 0;
+  let needsClientOcrCount = 0;
+  let duplicatesCount = 0;
+  let autoCommittedFullCount = 0;
+  let autoCommittedPartialCount = 0;
+
+  let mrzFoundCount = 0;
+  let mrzAllValidCount = 0;
+  let mrzFailedCount = 0;
+  const mrzWarningBuckets: Record<string, number> = {};
+
+  const rowColors: Record<string, number> = {};
+  const errorReasonBuckets: Record<string, number> = {};
+  const correctionRuleTypes: Record<string, number> = {};
+  const unrecognizedHeaders: Record<string, number> = {};
+
+  let tabularInspected = 0;
+  for (const r of rawRows) {
+    const ext = (r.file_extension || '').toLowerCase() || 'no_ext';
+    inc(byExt, ext);
+    inc(byStatus, r.status);
+    if (r.duplicate_of_id) duplicatesCount++;
+    if (!String(r.extracted_text || '').trim()) emptyExtractedTextCount++;
+
+    const draft = parseJsonSafe<Partial<ReviewDraft>>(r.review_draft_json, {});
+    if (draft.source_kind) inc(bySourceKind, draft.source_kind);
+    if (draft.ocr_engine) inc(byOcrEngine, draft.ocr_engine);
+    if (draft.needs_client_ocr) needsClientOcrCount++;
+    if (draft.auto_commit_mode === 'full') autoCommittedFullCount++;
+    if (draft.auto_commit_mode === 'partial') autoCommittedPartialCount++;
+
+    if (Array.isArray(draft.rows)) {
+      for (const row of draft.rows) {
+        if (row?.color) inc(rowColors, row.color);
+        if (Array.isArray(row?.errors)) {
+          for (const e of row.errors) inc(errorReasonBuckets, classifyErrorReason(e));
+        }
+        if (Array.isArray(row?.corrections)) {
+          for (const cr of row.corrections) inc(correctionRuleTypes, cr?.rule_type || 'unknown');
+        }
+      }
+    }
+
+    const mrz = parseJsonSafe<{found?: boolean; all_checks_valid?: boolean; warnings?: string[]}>(r.mrz_json, {});
+    if (mrz?.found) {
+      mrzFoundCount++;
+      if (mrz.all_checks_valid) {
+        mrzAllValidCount++;
+      } else {
+        mrzFailedCount++;
+        for (const w of mrz.warnings || []) inc(mrzWarningBuckets, classifyMrzWarning(w));
+      }
+    }
+
+    // Inspect ONLY header column names (never cell values!) on up to 60 spreadsheets
+    if (tabularInspected < 60 && ['.xlsx', '.xls', '.csv'].includes(ext)) {
+      const absPath = resolveVaultFile(r.relative_path);
+      if (absPath && fs.existsSync(absPath)) {
+        tabularInspected++;
+        try {
+          const wb =
+            ext === '.csv'
+              ? XLSX.read(fs.readFileSync(absPath, 'utf8').replace(/^\uFEFF/, ''), {type: 'string', raw: true, sheetRows: 2})
+              : XLSX.read(fs.readFileSync(absPath), {type: 'buffer', sheetRows: 2});
+          const firstSheet = wb.SheetNames[0];
+          if (firstSheet) {
+            const aoa = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[firstSheet], {header: 1, range: 0});
+            const headerRow = Array.isArray(aoa[0]) ? aoa[0] : [];
+            for (const cell of headerRow) {
+              const h = String(cell ?? '').trim();
+              if (looksLikeDataNotHeader(h)) continue;
+              if (!isKnownTabularHeader(h)) {
+                inc(unrecognizedHeaders, h);
+              }
+            }
+          }
+        } catch {
+          // skip unreadable spreadsheet
+        }
+      }
+    }
+  }
+
+  const ruleRows = db
+    .prepare('SELECT rule_type, decision, COUNT(*) as c, SUM(usage_count) as uses FROM correction_rules GROUP BY rule_type, decision')
+    .all() as Array<{rule_type: string; decision: string; c: number; uses: number}>;
+
+  const topCategories = db
+    .prepare('SELECT event_type, COUNT(*) as count FROM events WHERE deleted_at IS NULL GROUP BY event_type ORDER BY count DESC LIMIT 20')
+    .all() as Array<{event_type: string; count: number}>;
+
+  const topStatuses = db
+    .prepare('SELECT status, COUNT(*) as count FROM events WHERE deleted_at IS NULL GROUP BY status ORDER BY count DESC LIMIT 20')
+    .all() as Array<{status: string; count: number}>;
+
+  const countTable = (sql: string) => (db.prepare(sql).get() as {c: number}).c;
+
+  const topUnrecognizedHeaders = Object.entries(unrecognizedHeaders)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 50)
+    .map(([header, count]) => ({header, count}));
+
+  res.json({
+    schema_version: 'diagnostics-v1',
+    generated_at: nowIso(),
+    privacy_notice: 'تقرير تقني مجهول تماماً: لا يحتوي على أي أسماء أشخاص أو أرقام جوازات أو نصوص ملفات أو قيم خلايا أو أسماء ملفات.',
+    environment: {
+      node_version: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      db_size_bytes: dbSizeBytes,
+      tesseract_cli: {available: tess.available, version: tess.version || null, langs: tess.langs},
+      pdftoppm_available: pdftoppmAvailable,
+      local_tesseract_js: checkLocalTesseractJsAssets(),
+    },
+    settings: {
+      auto_commit_clean_files: Boolean(getSystemSetting<boolean>('auto_commit_clean_files', true)),
+      backup_include_raw_files: Boolean(getSystemSetting<boolean>('backup_include_raw_files', false)),
+    },
+    counts: {
+      persons: countTable('SELECT COUNT(*) as c FROM persons WHERE deleted_at IS NULL'),
+      events: countTable('SELECT COUNT(*) as c FROM events WHERE deleted_at IS NULL'),
+      entities: countTable('SELECT COUNT(*) as c FROM entities'),
+      raw_items: rawRows.length,
+      attachments: countTable('SELECT COUNT(*) as c FROM attachments'),
+      documents: countTable('SELECT COUNT(*) as c FROM documents'),
+      backups: countTable('SELECT COUNT(*) as c FROM backups'),
+      pending_conflicts: countTable("SELECT COUNT(*) as c FROM sync_conflicts WHERE status = 'pending'"),
+    },
+    raw_items_breakdown: {
+      by_extension: byExt,
+      by_status: byStatus,
+      by_source_kind: bySourceKind,
+      by_ocr_engine: byOcrEngine,
+      empty_extracted_text_count: emptyExtractedTextCount,
+      needs_client_ocr_count: needsClientOcrCount,
+      duplicates_count: duplicatesCount,
+      auto_committed_full_count: autoCommittedFullCount,
+      auto_committed_partial_count: autoCommittedPartialCount,
+    },
+    mrz_stats: {
+      total_found: mrzFoundCount,
+      all_checks_valid_count: mrzAllValidCount,
+      failed_checks_count: mrzFailedCount,
+      failure_warning_buckets: mrzWarningBuckets,
+    },
+    review_quality: {
+      row_colors: rowColors,
+      error_reason_buckets: errorReasonBuckets,
+      correction_rule_types: correctionRuleTypes,
+      learned_rules: ruleRows,
+    },
+    unrecognized_tabular_headers: topUnrecognizedHeaders,
+    tabular_files_inspected: tabularInspected,
+    top_categories: topCategories,
+    top_statuses: topStatuses,
   });
 });
 
@@ -548,7 +831,113 @@ apiRouter.get('/search', (req, res) => {
   }
 
   matchedPersons.sort((a, b) => b.score - a.score);
-  res.json({persons: matchedPersons, events: matchedEvents.slice(0, 100)});
+
+  const qLow = q.toLowerCase();
+
+  // Search memos/letters/requests
+  const allMemos = db
+    .prepare('SELECT * FROM memos WHERE deleted_at IS NULL ORDER BY memo_date DESC, updated_at DESC')
+    .all() as Array<Record<string, unknown>>;
+  const personById = new Map<string, Record<string, unknown>>(allPersons.map((p) => [String(p.id), p]));
+  const matchedMemos = allMemos
+    .filter((m) => {
+      if (entityFilter && m.entity_id !== entityFilter) return false;
+      if (dateFrom && String(m.memo_date || '') && String(m.memo_date || '') < dateFrom) return false;
+      if (dateTo && String(m.memo_date || '') && String(m.memo_date || '') > dateTo) return false;
+      if (refFilter && !String(m.normalized_reference || '').includes(refFilter)) return false;
+      if (!q) return true;
+      const hay = `${m.title || ''} ${m.memo_type || ''} ${m.reference_number || ''} ${m.entity_name || ''} ${m.summary || ''} ${m.arabic_text || ''} ${m.english_text || ''} ${m.notes || ''}`;
+      return (
+        (normQAr && normalizeArabic(hay).includes(normQAr)) ||
+        (normQRef && String(m.normalized_reference || '').includes(normQRef)) ||
+        hay.toLowerCase().includes(qLow)
+      );
+    })
+    .slice(0, 60)
+    .map((m) => {
+      const pids = parseJsonSafe<string[]>(String(m.linked_person_ids_json || '[]'), []);
+      const linked_persons = pids
+        .map((id) => personById.get(id))
+        .filter((p): p is Record<string, unknown> => Boolean(p))
+        .map((p) => ({
+          id: String(p.id),
+          full_name_ar: String(p.full_name_ar || ''),
+          full_name_en: String(p.full_name_en || ''),
+          passport_number: String(p.passport_number || ''),
+          nationality: String(p.nationality || ''),
+        }));
+      return {...m, linked_persons};
+    });
+
+  // Search entities
+  const allEntities = db
+    .prepare(`
+      SELECT en.*, (SELECT COUNT(*) FROM events e WHERE e.entity_id = en.id AND e.deleted_at IS NULL) as events_count
+      FROM entities en
+      ORDER BY en.name ASC
+    `)
+    .all() as Array<Record<string, unknown>>;
+  const matchedEntities = allEntities
+    .filter((en) => {
+      if (entityFilter && en.id !== entityFilter) return false;
+      if (!q) return true;
+      const hay = `${en.name || ''} ${en.entity_type || ''} ${en.contact_info || ''} ${en.notes || ''} ${en.aliases_json || ''}`;
+      return (normQAr && normalizeArabic(hay).includes(normQAr)) || hay.toLowerCase().includes(qLow);
+    })
+    .slice(0, 40);
+
+  // Search raw items (filename, sender, extracted_text)
+  const allRaw = db
+    .prepare(`
+      SELECT id, original_filename, relative_path, file_extension, file_size, status, received_at,
+             sender_name, sender_entity_name, processing_notes, extracted_text
+      FROM raw_items
+      ORDER BY received_at DESC
+      LIMIT 400
+    `)
+    .all() as Array<Record<string, unknown>>;
+  const matchedRaw = allRaw
+    .filter((r) => {
+      if (!q) return false;
+      const hay = `${r.original_filename || ''} ${r.sender_name || ''} ${r.sender_entity_name || ''} ${r.processing_notes || ''} ${r.extracted_text || ''}`;
+      return (
+        (normQAr && normalizeArabic(hay).includes(normQAr)) ||
+        (normQPass && normalizePassport(hay).includes(normQPass) && normQPass.length >= 4) ||
+        hay.toLowerCase().includes(qLow)
+      );
+    })
+    .slice(0, 40)
+    .map(({extracted_text: _unused, ...rest}) => rest);
+
+  // Search attachments
+  const allAttachments = db
+    .prepare(`
+      SELECT a.*, p.full_name_ar, p.full_name_en, e.event_type, e.event_date,
+             r.original_filename, r.file_extension, r.mime_type, r.received_at
+      FROM attachments a
+      LEFT JOIN persons p ON p.id = a.person_id
+      LEFT JOIN events e ON e.id = a.event_id
+      LEFT JOIN raw_items r ON r.id = a.raw_item_id
+      ORDER BY a.created_at DESC
+      LIMIT 300
+    `)
+    .all() as Array<Record<string, unknown>>;
+  const matchedAttachments = allAttachments
+    .filter((a) => {
+      if (!q) return false;
+      const hay = `${a.title || ''} ${a.file_type || ''} ${a.notes || ''} ${a.full_name_ar || ''} ${a.full_name_en || ''} ${a.original_filename || ''}`;
+      return (normQAr && normalizeArabic(hay).includes(normQAr)) || hay.toLowerCase().includes(qLow);
+    })
+    .slice(0, 40);
+
+  res.json({
+    persons: matchedPersons,
+    events: matchedEvents.slice(0, 100),
+    memos: matchedMemos,
+    entities: matchedEntities,
+    raw_items: matchedRaw,
+    attachments: matchedAttachments,
+  });
 });
 
 // ---------- Persons CRUD & Full Dossier ----------
@@ -612,7 +1001,17 @@ apiRouter.get('/persons/:id', (req, res) => {
         .all(...idsArr)
     : [];
 
-  res.json({person, events, documents, attachments, raw_sources: rawSources});
+  const allMemosForPerson = db
+    .prepare('SELECT * FROM memos WHERE deleted_at IS NULL ORDER BY memo_date DESC, updated_at DESC')
+    .all() as Array<Record<string, unknown>>;
+  const linkedMemos = allMemosForPerson.filter((m) => {
+    const ids = parseJsonSafe<string[]>(String(m.linked_person_ids_json || '[]'), []);
+    if (ids.includes(String(req.params.id))) return true;
+    const rid = m.raw_item_id ? String(m.raw_item_id) : '';
+    return Boolean(rid && sourceIds.has(rid));
+  });
+
+  res.json({person, events, documents, attachments, raw_sources: rawSources, memos: linkedMemos});
 });
 
 apiRouter.post('/persons', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
@@ -913,13 +1312,16 @@ apiRouter.get('/trash', requireRole('admin'), (_req, res) => {
       ORDER BY e.deleted_at DESC
     `)
     .all();
-  res.json({persons, events});
+  const memos = db
+    .prepare('SELECT id, title, memo_type, reference_number, memo_date, status, deleted_at, deleted_by FROM memos WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC')
+    .all();
+  res.json({persons, events, memos});
 });
 
 apiRouter.post('/trash/restore', requireRole('admin'), (req: AuthedRequest, res) => {
   const table = String(req.body?.table || '');
   const id = String(req.body?.id || '').trim();
-  if ((table !== 'persons' && table !== 'events') || !id) {
+  if ((table !== 'persons' && table !== 'events' && table !== 'memos') || !id) {
     res.status(400).json({error: 'معرّف السجل أو الجدول غير صالح'});
     return;
   }
@@ -932,6 +1334,201 @@ apiRouter.post('/trash/restore', requireRole('admin'), (req: AuthedRequest, res)
   db.prepare(`UPDATE ${table} SET deleted_at = NULL, deleted_by = '', updated_at = ?, version = version + 1 WHERE id = ?`).run(nowIso(), id);
   writeAuditLog(req.user!.id, req.user!.username, 'restore', table, id, `استرجاع سجل من سلة المحذوفات (${table})`, {}, getDeviceNameFromReq(req));
   res.json({ok: true});
+});
+
+// ---------- Memos, Letters & Requests CRUD ----------
+
+function hydrateMemoRow(db: ReturnType<typeof getDb>, row: Record<string, unknown>) {
+  const pids = parseJsonSafe<string[]>(String(row.linked_person_ids_json || '[]'), []);
+  const linked_persons = pids.length
+    ? db
+        .prepare(
+          `SELECT id, full_name_ar, full_name_en, passport_number, nationality FROM persons WHERE deleted_at IS NULL AND id IN (${pids.map(() => '?').join(',')})`
+        )
+        .all(...pids)
+    : [];
+  return {...row, linked_persons};
+}
+
+apiRouter.get('/memos', (req, res) => {
+  const db = getDb();
+  const qNorm = normalizeArabic(String(req.query.q || ''));
+  const qLow = String(req.query.q || '').trim().toLowerCase();
+  const memoType = String(req.query.memo_type || '').trim();
+  const statusFilter = String(req.query.status || '').trim();
+  const rows = db
+    .prepare('SELECT * FROM memos WHERE deleted_at IS NULL ORDER BY memo_date DESC, updated_at DESC')
+    .all() as Array<Record<string, unknown>>;
+
+  const filtered = rows.filter((m) => {
+    if (memoType && String(m.memo_type || '') !== memoType) return false;
+    if (statusFilter && String(m.status || '') !== statusFilter) return false;
+    if (qNorm || qLow) {
+      const hay = `${m.title || ''} ${m.memo_type || ''} ${m.reference_number || ''} ${m.entity_name || ''} ${m.summary || ''} ${m.arabic_text || ''} ${m.english_text || ''} ${m.notes || ''}`;
+      if (!normalizeArabic(hay).includes(qNorm) && !hay.toLowerCase().includes(qLow)) return false;
+    }
+    return true;
+  });
+
+  res.json({memos: filtered.map((r) => hydrateMemoRow(db, r))});
+});
+
+apiRouter.get('/memos/:id', (req, res) => {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT * FROM memos WHERE id = ? AND deleted_at IS NULL')
+    .get(req.params.id) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(404).json({error: 'المذكرة أو الخطاب غير موجود'});
+    return;
+  }
+  const rawItem = row.raw_item_id
+    ? db
+        .prepare('SELECT id, original_filename, relative_path, file_extension, file_size, status, received_at FROM raw_items WHERE id = ?')
+        .get(String(row.raw_item_id)) || null
+    : null;
+  res.json({memo: hydrateMemoRow(db, row), raw_item: rawItem});
+});
+
+apiRouter.post('/memos', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const title = String(req.body?.title || '').trim();
+  if (!title) {
+    res.status(400).json({error: 'عنوان المذكرة أو الخطاب مطلوب'});
+    return;
+  }
+  const memoType = String(req.body?.memo_type || 'مذكرة').trim();
+  const referenceNumber = String(req.body?.reference_number || '').trim();
+  const memoDate = String(req.body?.memo_date || '').trim() || new Date().toISOString().slice(0, 10);
+  const direction = String(req.body?.direction || 'وارد').trim();
+  const entityId = String(req.body?.entity_id || '').trim() || null;
+  const entityName = String(req.body?.entity_name || '').trim();
+  const status = String(req.body?.status || 'قيد المتابعة').trim();
+  const summary = String(req.body?.summary || '').trim();
+  const arabicText = String(req.body?.arabic_text || '').trim();
+  const englishText = String(req.body?.english_text || '').trim();
+  const notes = String(req.body?.notes || '').trim();
+  const rawItemId = String(req.body?.raw_item_id || '').trim() || null;
+  const linkedPersonIds = Array.isArray(req.body?.linked_person_ids)
+    ? Array.from(new Set(req.body.linked_person_ids.map((x: unknown) => String(x || '').trim()).filter(Boolean)))
+    : [];
+
+  const db = getDb();
+  const id = newId();
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+
+  db.prepare(`
+    INSERT INTO memos (
+      id, title, memo_type, reference_number, normalized_reference, memo_date, direction,
+      entity_id, entity_name, status, summary, arabic_text, english_text, notes,
+      raw_item_id, linked_person_ids_json, created_at, updated_at, device_name, version
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+  `).run(
+    id,
+    title,
+    memoType,
+    referenceNumber,
+    normalizeReference(referenceNumber),
+    memoDate,
+    direction,
+    entityId,
+    entityName,
+    status,
+    summary,
+    arabicText,
+    englishText,
+    notes,
+    rawItemId,
+    JSON.stringify(linkedPersonIds),
+    ts,
+    ts,
+    dev
+  );
+
+  writeAuditLog(req.user!.id, req.user!.username, 'create', 'memos', id, `إنشاء مذكرة/خطاب: ${title}`, {memoType, referenceNumber}, dev);
+  const created = db.prepare('SELECT * FROM memos WHERE id = ?').get(id) as Record<string, unknown>;
+  res.status(201).json({memo: hydrateMemoRow(db, created)});
+});
+
+apiRouter.put('/memos/:id', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM memos WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({error: 'المذكرة أو الخطاب غير موجود'});
+    return;
+  }
+
+  const title = req.body?.title !== undefined ? String(req.body.title).trim() : String(existing.title);
+  if (!title) {
+    res.status(400).json({error: 'عنوان المذكرة أو الخطاب مطلوب'});
+    return;
+  }
+  const memoType = req.body?.memo_type !== undefined ? String(req.body.memo_type).trim() : String(existing.memo_type);
+  const referenceNumber = req.body?.reference_number !== undefined ? String(req.body.reference_number).trim() : String(existing.reference_number);
+  const memoDate = req.body?.memo_date !== undefined ? String(req.body.memo_date).trim() : String(existing.memo_date);
+  const direction = req.body?.direction !== undefined ? String(req.body.direction).trim() : String(existing.direction);
+  const entityId = req.body?.entity_id !== undefined ? (String(req.body.entity_id).trim() || null) : (existing.entity_id as string | null);
+  const entityName = req.body?.entity_name !== undefined ? String(req.body.entity_name).trim() : String(existing.entity_name);
+  const status = req.body?.status !== undefined ? String(req.body.status).trim() : String(existing.status);
+  const summary = req.body?.summary !== undefined ? String(req.body.summary).trim() : String(existing.summary);
+  const arabicText = req.body?.arabic_text !== undefined ? String(req.body.arabic_text).trim() : String(existing.arabic_text);
+  const englishText = req.body?.english_text !== undefined ? String(req.body.english_text).trim() : String(existing.english_text);
+  const notes = req.body?.notes !== undefined ? String(req.body.notes).trim() : String(existing.notes);
+  const linkedJson = Array.isArray(req.body?.linked_person_ids)
+    ? JSON.stringify(Array.from(new Set(req.body.linked_person_ids.map((x: unknown) => String(x || '').trim()).filter(Boolean))))
+    : String(existing.linked_person_ids_json || '[]');
+
+  const ts = nowIso();
+  const dev = getDeviceNameFromReq(req);
+
+  db.prepare(`
+    UPDATE memos
+    SET title = ?, memo_type = ?, reference_number = ?, normalized_reference = ?, memo_date = ?,
+        direction = ?, entity_id = ?, entity_name = ?, status = ?, summary = ?,
+        arabic_text = ?, english_text = ?, notes = ?, linked_person_ids_json = ?,
+        updated_at = ?, device_name = ?, version = version + 1
+    WHERE id = ?
+  `).run(
+    title,
+    memoType,
+    referenceNumber,
+    normalizeReference(referenceNumber),
+    memoDate,
+    direction,
+    entityId,
+    entityName,
+    status,
+    summary,
+    arabicText,
+    englishText,
+    notes,
+    linkedJson,
+    ts,
+    dev,
+    req.params.id
+  );
+
+  writeAuditLog(req.user!.id, req.user!.username, 'update', 'memos', String(req.params.id), `تعديل مذكرة/خطاب: ${title}`, {}, dev);
+  const updated = db.prepare('SELECT * FROM memos WHERE id = ?').get(req.params.id) as Record<string, unknown>;
+  res.json({memo: hydrateMemoRow(db, updated)});
+});
+
+apiRouter.delete('/memos/:id', requireRole('admin'), (req: AuthedRequest, res) => {
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM memos WHERE id = ? AND deleted_at IS NULL').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({error: 'المذكرة أو الخطاب غير موجود'});
+    return;
+  }
+  const ts = nowIso();
+  db.prepare('UPDATE memos SET deleted_at = ?, deleted_by = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(
+    ts,
+    req.user!.username,
+    ts,
+    req.params.id
+  );
+  writeAuditLog(req.user!.id, req.user!.username, 'soft_delete', 'memos', String(req.params.id), `نقل مذكرة إلى سلة المحذوفات: ${existing.title}`, {}, getDeviceNameFromReq(req));
+  res.json({ok: true, moved_to_trash: true});
 });
 
 // Safe Manual Merge of Two Person Records (explicit user decision only!)
@@ -1396,7 +1993,7 @@ apiRouter.get('/raw-items/:id/file', (req, res) => {
 });
 
 // Upload single or batch files using disk temp storage (always saved to raw vault FIRST before processing!)
-apiRouter.post('/raw-items/upload', requireRole('admin', 'data_entry'), uploadRawDisk.array('files', 30), async (req: AuthedRequest, res) => {
+apiRouter.post('/raw-items/upload', requireRole('admin', 'data_entry'), uploadRawDisk.array('files', 100), async (req: AuthedRequest, res) => {
   const files = (req.files as Express.Multer.File[]) || [];
   if (files.length === 0) {
     res.status(400).json({error: 'يرجى اختيار ملف واحد على الأقل'});
@@ -1471,13 +2068,22 @@ apiRouter.post('/raw-items/upload', requireRole('admin', 'data_entry'), uploadRa
       }
 
       let draft: ReviewDraft | null = null;
+      let itemStatus: string = saved.duplicateOf ? 'needs_review' : 'new';
+      let processingNotes = '';
       // Never auto-process duplicates unless user explicitly orders reprocessing
       if (autoProcess && !saved.duplicateOf) {
         try {
           const proc = await processRawItem(saved.rawItemId);
           draft = proc.draft;
-        } catch {
+          itemStatus = proc.status;
+          const rowInfo = getDb()
+            .prepare('SELECT processing_notes FROM raw_items WHERE id = ?')
+            .get(saved.rawItemId) as {processing_notes?: string} | undefined;
+          processingNotes = rowInfo?.processing_notes || '';
+        } catch (procErr) {
+          console.error('[upload] auto-process error:', procErr);
           // Raw file remains safely stored even if processing failed
+          itemStatus = 'needs_review';
         }
       }
 
@@ -1488,9 +2094,26 @@ apiRouter.post('/raw-items/upload', requireRole('admin', 'data_entry'), uploadRa
         relative_path: saved.relativePath,
         sha256: saved.sha256,
         duplicate_of: saved.duplicateOf,
+        status: itemStatus,
+        processing_notes: processingNotes,
         draft,
       });
     }
+  } catch (err) {
+    console.error('[upload] failed:', err);
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const msg =
+      code === 'ENAMETOOLONG'
+        ? 'اسم الملف طويل جداً بالنسبة لنظام الملفات.'
+        : code === 'ENOSPC'
+        ? 'لا توجد مساحة تخزين كافية على الخادم.'
+        : code === 'EACCES' || code === 'EPERM'
+        ? 'تعذرت الكتابة في مجلد مخزن الخام بسبب صلاحيات المجلد.'
+        : err instanceof Error
+        ? `فشل حفظ الملف: ${err.message}`
+        : 'فشل رفع وحفظ الملف في مخزن الخام';
+    res.status(500).json({error: msg});
+    return;
   } finally {
     for (const file of files) safeUnlink(file.path);
   }
@@ -1509,15 +2132,95 @@ apiRouter.post('/raw-items/:id/process', requireRole('admin', 'data_entry'), asy
   }
 });
 
-// Submit client-side offline Tesseract.js OCR + bounding boxes + MRZ
+// Render and list PNG page images for a PDF raw item (uses pdftoppm or Ghostscript gs)
+apiRouter.get('/raw-items/:id/pdf-pages', async (req, res) => {
+  const db = getDb();
+  const item = db
+    .prepare('SELECT id, original_filename, relative_path, file_extension FROM raw_items WHERE id = ?')
+    .get(req.params.id) as {id: string; original_filename: string; relative_path: string; file_extension: string} | undefined;
+  if (!item) {
+    res.status(404).json({error: 'الملف غير موجود'});
+    return;
+  }
+  if ((item.file_extension || '').toLowerCase() !== '.pdf') {
+    res.status(400).json({error: 'تقسيم الصفحات متاح لملفات PDF فقط'});
+    return;
+  }
+  const absPath = resolveVaultFile(item.relative_path);
+  if (!absPath || !fs.existsSync(absPath)) {
+    res.status(404).json({error: 'ملف الأصل غير متاح'});
+    return;
+  }
+  try {
+    const outDir = path.join(WORKING_DIR, 'pdf_pages', path.basename(item.id));
+    const pngs = await renderPdfPagesToImages(absPath, outDir, 10, 180);
+    const pages = pngs.map((p, idx) => ({
+      page: idx + 1,
+      filename: path.basename(p),
+      url: `/api/raw-items/${item.id}/pdf-pages/${idx + 1}`,
+    }));
+    res.json({pages_count: pages.length, pages});
+  } catch (err) {
+    res.status(500).json({error: err instanceof Error ? err.message : 'تعذر تقسيم صفحات PDF'});
+  }
+});
+
+// Serve a rendered PDF page PNG safely (strictly confined inside WORKING_DIR/pdf_pages/<id>)
+apiRouter.get('/raw-items/:id/pdf-pages/:page', (req, res) => {
+  const safeId = path.basename(String(req.params.id || ''));
+  const pageNum = Number(req.params.page);
+  if (!safeId || !Number.isInteger(pageNum) || pageNum < 1 || pageNum > 100) {
+    res.status(400).json({error: 'رقم صفحة غير صالح'});
+    return;
+  }
+  const baseDir = path.resolve(WORKING_DIR, 'pdf_pages', safeId);
+  if (!fs.existsSync(baseDir)) {
+    res.status(404).json({error: 'الصفحات غير مهيأة بعد'});
+    return;
+  }
+  const pngs = fs
+    .readdirSync(baseDir)
+    .filter((f) => /^page[-_]\d+\.png$/i.test(f))
+    .sort();
+  const targetName = pngs[pageNum - 1];
+  if (!targetName) {
+    res.status(404).json({error: 'الصفحة غير موجودة'});
+    return;
+  }
+  const resolved = path.resolve(baseDir, targetName);
+  if (!resolved.startsWith(baseDir + path.sep) || !fs.existsSync(resolved)) {
+    res.status(404).json({error: 'الصفحة غير متاحة'});
+    return;
+  }
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  fs.createReadStream(resolved).pipe(res);
+});
+
+// Submit client-side offline Tesseract.js sequential dual-pass OCR + bounding boxes + MRZ
 apiRouter.post('/raw-items/:id/ocr-result', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
   try {
     const text = String(req.body?.text || '');
     const words = Array.isArray(req.body?.words) ? req.body.words : [];
     const mrzOverride = req.body?.mrz_text ? String(req.body.mrz_text) : undefined;
     const engine = req.body?.engine === 'tesseract_cli' ? 'tesseract_cli' : 'browser_tesseract';
-    const out = applyClientOcrResult(req.params.id, text, words, engine, mrzOverride);
-    writeAuditLog(req.user!.id, req.user!.username, 'ocr_complete', 'raw_items', String(req.params.id), 'تحديث نتيجة OCR وMRZ في شاشة المراجعة', {engine}, getDeviceNameFromReq(req));
+    const extra = {
+      arabicText: typeof req.body?.arabic_text === 'string' ? req.body.arabic_text : undefined,
+      englishText: typeof req.body?.english_text === 'string' ? req.body.english_text : undefined,
+      pagesInfo: Array.isArray(req.body?.pages_info) ? (req.body.pages_info as PdfPageOcrSummary[]) : undefined,
+      ocrMode: (req.body?.ocr_mode === 'dual_sequential' ? 'dual_sequential' : 'single') as 'dual_sequential' | 'single',
+    };
+    const out = applyClientOcrResult(req.params.id, text, words, engine, mrzOverride, extra);
+    writeAuditLog(
+      req.user!.id,
+      req.user!.username,
+      'ocr_complete',
+      'raw_items',
+      String(req.params.id),
+      `تحديث نتيجة OCR (${extra.ocrMode}) وMRZ في شاشة المراجعة`,
+      {engine, ocr_mode: extra.ocrMode, pages: extra.pagesInfo?.length || 0},
+      getDeviceNameFromReq(req)
+    );
     res.json(out);
   } catch (err) {
     res.status(400).json({error: err instanceof Error ? err.message : 'خطأ في حفظ نتيجة OCR'});
@@ -1571,205 +2274,23 @@ apiRouter.post('/corrections/decision', requireRole('admin', 'data_entry'), (req
 
 // Confirm Review Screen -> Commit approved rows into main tables & link every record back to raw item
 apiRouter.post('/raw-items/:id/commit-review', requireRole('admin', 'data_entry'), (req: AuthedRequest, res) => {
-  const db = getDb();
-  const rawItem = db.prepare('SELECT * FROM raw_items WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
-  if (!rawItem) {
-    res.status(404).json({error: 'الملف الخام غير موجود'});
-    return;
-  }
   const rows = (req.body?.rows as ReviewRow[]) || [];
   const targetCategory = String(req.body?.target_category || '').trim().slice(0, 120);
-  const includedRows = rows.filter((r) => r && r.included && r.action !== 'skip');
-  if (includedRows.length === 0) {
-    res.status(400).json({error: 'لا توجد صفوف محددة للاعتماد'});
-    return;
-  }
-
-  const ts = nowIso();
-  const dev = getDeviceNameFromReq(req);
-  const rawId = String(rawItem.id);
-  let createdPersons = 0;
-  let createdEvents = 0;
-  let createdEntities = 0;
-  let linkedExisting = 0;
-
-  db.exec('BEGIN IMMEDIATE');
   try {
-    for (const row of includedRows) {
-      const d = row.data;
-      if (!d) continue;
-
-      // Resolve or create entity
-      let entityId: string | null = row.matched_entity_id || null;
-      const entityName = (d.entity_name || String(rawItem.sender_entity_name || '')).trim();
-      if (!entityId && entityName) {
-        const normEnt = normalizeArabic(entityName);
-        const foundEnt = db.prepare('SELECT id, raw_source_ids_json FROM entities WHERE normalized_name = ? LIMIT 1').get(normEnt) as
-          | {id: string; raw_source_ids_json: string}
-          | undefined;
-        if (foundEnt) {
-          entityId = foundEnt.id;
-          db.prepare('UPDATE entities SET raw_source_ids_json = ?, updated_at = ? WHERE id = ?').run(
-            appendUniqueId(foundEnt.raw_source_ids_json, rawId),
-            ts,
-            entityId
-          );
-        } else {
-          entityId = newId();
-          db.prepare(`
-            INSERT INTO entities (id, name, normalized_name, aliases_json, entity_type, contact_info, notes, raw_source_ids_json, created_at, updated_at, device_name, version)
-            VALUES (?, ?, ?, '[]', 'جهة واردة', '', '', ?, ?, ?, ?, 1)
-          `).run(entityId, entityName, normEnt, JSON.stringify([rawId]), ts, ts, dev);
-          createdEntities++;
-        }
-      }
-
-      // Resolve or create person
-      let personId: string | null = null;
-      if ((row.action === 'add_event_to_existing' || row.action === 'link_candidate') && row.matched_person_id) {
-        const exP = db.prepare('SELECT id, raw_source_ids_json FROM persons WHERE id = ?').get(row.matched_person_id) as
-          | {id: string; raw_source_ids_json: string}
-          | undefined;
-        if (exP) {
-          personId = exP.id;
-          db.prepare('UPDATE persons SET raw_source_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(
-            appendUniqueId(exP.raw_source_ids_json, rawId),
-            ts,
-            personId
-          );
-          linkedExisting++;
-        }
-      }
-
-      if (!personId) {
-        const normPass = normalizePassport(d.passport_number || '');
-        if (normPass) {
-          const exByPass = db.prepare('SELECT id, raw_source_ids_json FROM persons WHERE normalized_passport = ? LIMIT 1').get(normPass) as
-            | {id: string; raw_source_ids_json: string}
-            | undefined;
-          if (exByPass) {
-            personId = exByPass.id;
-            db.prepare('UPDATE persons SET raw_source_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(
-              appendUniqueId(exByPass.raw_source_ids_json, rawId),
-              ts,
-              personId
-            );
-            linkedExisting++;
-          }
-        }
-      }
-
-      if (!personId) {
-        personId = newId();
-        db.prepare(`
-          INSERT INTO persons (
-            id, full_name_ar, full_name_ar_original, normalized_name_ar, full_name_en, normalized_name_en,
-            passport_number, passport_number_original, normalized_passport, nationality, date_of_birth,
-            gender, passport_expiry, notes, raw_source_ids_json, created_at, updated_at, device_name, version
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 1)
-        `).run(
-          personId,
-          d.full_name_ar || '',
-          d.full_name_ar_original || d.full_name_ar || '',
-          normalizeArabic(d.full_name_ar || ''),
-          d.full_name_en || '',
-          normalizeEnglish(d.full_name_en || ''),
-          d.passport_number || '',
-          d.passport_number_original || d.passport_number || '',
-          normalizePassport(d.passport_number || ''),
-          d.nationality || '',
-          d.date_of_birth || '',
-          d.gender || '',
-          d.passport_expiry || '',
-          JSON.stringify([rawId]),
-          ts,
-          ts,
-          dev
-        );
-        createdPersons++;
-      }
-
-      // Create linked event
-      const evId = newId();
-      const evDate = d.event_date && /^\d{4}-\d{2}-\d{2}$/.test(d.event_date) ? d.event_date : ts.slice(0, 10);
-      db.prepare(`
-        INSERT INTO events (
-          id, person_id, entity_id, event_type, event_date, reference_number, normalized_reference,
-          trip_name, status, description, raw_source_ids_json, created_at, updated_at, device_name, version
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-      `).run(
-        evId,
-        personId,
-        entityId,
-        targetCategory && (!d.event_type || d.event_type === 'وارد مستند' || d.event_type === 'حدث مسجل')
-          ? targetCategory
-          : d.event_type || targetCategory || 'وارد مستند',
-        evDate,
-        d.reference_number || '',
-        normalizeReference(d.reference_number || ''),
-        d.trip_name || '',
-        d.status || 'قيد المتابعة',
-        d.description || '',
-        JSON.stringify([rawId]),
-        ts,
-        ts,
-        dev
-      );
-      createdEvents++;
-
-      // Link attachment to event & raw file
-      db.prepare(`
-        INSERT INTO attachments (id, title, person_id, event_id, raw_item_id, file_type, notes, created_at, updated_at, device_name, version)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-      `).run(
-        newId(),
-        `أصل الوارد: ${rawItem.original_filename}`,
-        personId,
-        evId,
-        rawId,
-        String(rawItem.file_extension || 'ملف'),
-        `مربوط تلقائياً من شاشة المراجعة`,
-        ts,
-        ts,
-        dev
-      );
-    }
-
-    db.prepare(`
-      UPDATE raw_items
-      SET status = 'processed', processing_notes = ?, updated_at = ?, version = version + 1
-      WHERE id = ?
-    `).run(
-      `تمت المعالجة والاعتماد${targetCategory ? ` (${targetCategory})` : ''}: ${createdPersons} شخص جديد، ${linkedExisting} ربط موجود، ${createdEvents} حدث`,
-      ts,
-      rawId
+    const result = commitReviewRows(
+      String(req.params.id),
+      rows,
+      targetCategory,
+      req.user!.id,
+      req.user!.username,
+      getDeviceNameFromReq(req)
     );
-
-    db.exec('COMMIT');
+    res.json({ok: true, ...result});
   } catch (err) {
-    db.exec('ROLLBACK');
-    res.status(500).json({error: err instanceof Error ? err.message : 'فشل حفظ السجلات المعتمدة'});
-    return;
+    const msg = err instanceof Error ? err.message : 'فشل حفظ السجلات المعتمدة';
+    const status = msg.includes('غير موجود') ? 404 : msg.includes('لا توجد صفوف') ? 400 : 500;
+    res.status(status).json({error: msg});
   }
-
-  writeAuditLog(
-    req.user!.id,
-    req.user!.username,
-    'review_commit',
-    'raw_items',
-    rawId,
-    `اعتماد مراجعة الملف ${rawItem.original_filename}: ${createdPersons} شخص، ${createdEvents} حدث، ${linkedExisting} ربط`,
-    {createdPersons, createdEvents, createdEntities, linkedExisting},
-    dev
-  );
-
-  res.json({
-    ok: true,
-    created_persons: createdPersons,
-    created_events: createdEvents,
-    created_entities: createdEntities,
-    linked_existing: linkedExisting,
-  });
 });
 
 // ---------- Name Dictionary & Learned Corrections ----------
@@ -2220,12 +2741,18 @@ apiRouter.get('/audit-logs', requireRole('admin'), (req, res) => {
 apiRouter.get('/backups', requireRole('admin'), (_req, res) => {
   const db = getDb();
   const backups = db.prepare('SELECT * FROM backups ORDER BY created_at DESC').all();
-  res.json({backups, backups_dir: BACKUPS_DIR});
+  res.json({
+    backups,
+    backups_dir: BACKUPS_DIR,
+    raw_vault_dir: RAW_VAULT_DIR,
+    backup_include_raw_files: Boolean(getSystemSetting<boolean>('backup_include_raw_files', false)),
+  });
 });
 
 apiRouter.post('/backups/create', requireRole('admin'), async (req: AuthedRequest, res) => {
   try {
-    const b = await createFullBackup('manual', req.user!.username);
+    const includeRawFiles = Boolean(req.body?.include_raw_files);
+    const b = await createFullBackup('manual', req.user!.username, {includeRawFiles});
     res.status(201).json({backup: b});
   } catch (err) {
     res.status(500).json({error: err instanceof Error ? err.message : 'فشل إنشاء النسخة الاحتياطية'});
@@ -2537,11 +3064,13 @@ const SECTION_DEFINITIONS: Array<{
   keywords: string[];
 }> = [
   {id: 'sec_marriage', category: 'طلبات الزواج', keywords: ['زواج', 'زوج', 'marriage', 'spouse', 'wedding']},
+  {id: 'sec_naturalization', category: 'اكتساب الجنسية', keywords: ['اكتساب الجنسيه', 'طلب جنسيه', 'تجنس', 'منح الجنسيه', 'naturalization', 'citizenship']},
   {id: 'sec_yemeni_visas', category: 'تأشيرات اليمنيين', keywords: ['تاشيرات اليمنيين', 'تاشيره يمني', 'يمنيين', 'يمني', 'yemeni visa', 'yemen visa']},
   {id: 'sec_visas', category: 'التأشيرات', keywords: ['تاشيره', 'تأشيرة', 'فيزا', 'سمه دخول', 'visa']},
   {id: 'sec_residencies', category: 'الإقامات', keywords: ['اقامه', 'إقامة', 'مقيم', 'كفيل', 'residency', 'residence', 'iqama']},
-  {id: 'sec_passports', category: 'الجوازات والوثائق', keywords: ['جواز', 'وثيقه سفر', 'مستند سفر', 'passport', 'mrz']},
-  {id: 'sec_violations', category: 'المخالفات والترحيل والبلاغات', keywords: ['مخالفه', 'ترحيل', 'ابعاد', 'بلاغ', 'منع', 'تعميم', 'ضبط', 'محضر', 'تحري', 'محتجز', 'deport', 'violation']},
+  {id: 'sec_passports', category: 'الجوازات والوثائق', keywords: ['جواز', 'وثيقه سفر', 'مستند سفر', 'بطاقه عسكريه', 'passport', 'mrz']},
+  {id: 'sec_permits_memos', category: 'التصاريح والمذكرات والخطابات', keywords: ['تصريح', 'مذكره', 'خطاب', 'صادر', 'افاده', 'موافقه امنيه', 'permit', 'memo', 'letter']},
+  {id: 'sec_violations', category: 'المخالفات والترحيل والبلاغات', keywords: ['مخالفه', 'ترحيل', 'ابعاد', 'بلاغ', 'منع', 'تعميم', 'ضبط', 'محضر', 'تزوير', 'تحري', 'محتجز', 'deport', 'violation']},
   {id: 'sec_transport', category: 'مكاتب النقل', keywords: ['مكتب نقل', 'مكاتب النقل', 'شركه نقل', 'نقل بري', 'باص', 'حافله', 'سفريات', 'مباينه', 'transport', 'bus']},
   {id: 'sec_ports', category: 'حركة المنافذ والرحلات', keywords: ['رحله', 'مطار', 'منفذ', 'وصول', 'مغادره', 'ركاب', 'مسافر', 'flight', 'airport', 'port']},
 ];
@@ -2552,6 +3081,11 @@ function matchEventToSectionId(ev: {event_type: string; description: string; tri
   const haystackLow = `${ev.event_type || ''} ${ev.description || ''} ${ev.trip_name || ''}`.toLowerCase();
   const natNorm = normalizeArabic(ev.nationality || '');
   const natLow = (ev.nationality || '').toLowerCase();
+
+  // Check exact naturalization / marriage before broader keywords
+  if (exactType === 'اكتساب الجنسية' || haystackNorm.includes('اكتساب الجنسيه') || haystackLow.includes('naturalization') || haystackLow.includes('citizenship')) {
+    return 'sec_naturalization';
+  }
 
   // Check Yemeni visas specifically before generic visas (including exact 'التأشيرات' category)
   const isVisa =
@@ -2600,6 +3134,8 @@ apiRouter.get('/sections/counts', (_req, res) => {
     const matched = matchEventToSectionId(r);
     if (matched) counts[matched] = (counts[matched] || 0) + 1;
   }
+  const memosCount = (db.prepare('SELECT COUNT(*) as c FROM memos WHERE deleted_at IS NULL').get() as {c: number}).c;
+  counts.sec_permits_memos = (counts.sec_permits_memos || 0) + memosCount;
   res.json({counts});
 });
 
@@ -2647,12 +3183,35 @@ apiRouter.get('/sections/:key', (req, res) => {
     return true;
   });
 
+  // Also include linked memos for permits/memos section (and matching memos for naturalization)
+  let memos: Array<Record<string, unknown>> = [];
+  if (def.id === 'sec_permits_memos' || def.id === 'sec_naturalization') {
+    const allMemos = db
+      .prepare('SELECT * FROM memos WHERE deleted_at IS NULL ORDER BY memo_date DESC, updated_at DESC')
+      .all() as Array<Record<string, unknown>>;
+    memos = allMemos
+      .filter((m) => {
+        if (def.id === 'sec_naturalization') {
+          const hay = normalizeArabic(`${m.title || ''} ${m.memo_type || ''} ${m.summary || ''}`);
+          if (!hay.includes('جنسيه') && !hay.includes('تجنس')) return false;
+        }
+        if (statusFilter && String(m.status || '') !== statusFilter) return false;
+        if (qNorm || qLow) {
+          const hay = `${m.title || ''} ${m.memo_type || ''} ${m.reference_number || ''} ${m.entity_name || ''} ${m.summary || ''}`;
+          if (!normalizeArabic(hay).includes(qNorm) && !hay.toLowerCase().includes(qLow)) return false;
+        }
+        return true;
+      })
+      .map((m) => hydrateMemoRow(db, m));
+  }
+
   res.json({
     section: def,
     items: filtered.map((r) => ({
       ...r,
       raw_source_ids: parseJsonSafe<string[]>(String(r.raw_source_ids_json || '[]'), []),
     })),
+    memos,
   });
 });
 
@@ -2822,4 +3381,21 @@ apiRouter.post('/raw-items/:id/reprocess-with-mapping', requireRole('admin', 'da
 
   writeAuditLog(req.user!.id, req.user!.username, 'column_remap', 'raw_items', item.id, `إعادة مطابقة أعمدة ملف: ${item.original_filename}`, {rows: candidates.length}, getDeviceNameFromReq(req));
   res.json({draft});
+});
+
+// Unified JSON error handler for Multer & unexpected API errors
+apiRouter.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('[api] unhandled error:', err);
+  if (err instanceof multer.MulterError) {
+    const msg =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'حجم الملف يتجاوز الحد المسموح به (100 ميجابايت للملف الواحد).'
+        : err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE'
+        ? 'تم تجاوز عدد الملفات المسموح رفعه دفعة واحدة (الحد الأقصى 100 ملف).'
+        : `خطأ أثناء استقبال الملف: ${err.message}`;
+    res.status(400).json({error: msg});
+    return;
+  }
+  const message = err instanceof Error ? err.message : 'حدث خطأ غير متوقع في الخادم';
+  res.status(500).json({error: message});
 });

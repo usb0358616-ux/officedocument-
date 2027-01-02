@@ -227,23 +227,57 @@ export interface SuggestedCategory {
 
 export const DOCUMENT_CATEGORIES = [
   'طلبات الزواج',
+  'اكتساب الجنسية',
   'التأشيرات',
   'تأشيرات اليمنيين',
   'الإقامات',
   'الجوازات والوثائق',
+  'التصاريح والمذكرات والخطابات',
   'المخالفات والترحيل والبلاغات',
   'حركة المنافذ والرحلات',
   'مكاتب النقل',
   'مكاتبات ومذكرات عامة',
 ] as const;
 
+export interface MemoRecord {
+  id: string;
+  title: string;
+  memo_type: string;
+  reference_number: string;
+  memo_date: string;
+  direction: string;
+  entity_id: string | null;
+  entity_name: string;
+  status: string;
+  summary: string;
+  arabic_text: string;
+  english_text: string;
+  notes: string;
+  raw_item_id: string | null;
+  linked_person_ids_json: string;
+  linked_persons?: Array<{id: string; full_name_ar: string; full_name_en: string; passport_number: string; nationality: string}>;
+  created_at: string;
+  updated_at: string;
+  deleted_at?: string | null;
+}
+
+export interface PdfPageOcrSummary {
+  page: number;
+  form_type?: string;
+  arabic_text: string;
+  english_text: string;
+  mrz_found?: boolean;
+}
+
 export interface SectionDef {
   id:
     | 'sec_marriage'
+    | 'sec_naturalization'
     | 'sec_visas'
     | 'sec_yemeni_visas'
     | 'sec_residencies'
     | 'sec_passports'
+    | 'sec_permits_memos'
     | 'sec_violations'
     | 'sec_ports'
     | 'sec_transport';
@@ -260,6 +294,13 @@ export const SECTION_DEFS: SectionDef[] = [
     category: 'طلبات الزواج',
     description: 'كل السجلات والطلبات والموافقات المصنّفة ضمن طلبات وعقود الزواج.',
     matchKeywords: ['زواج', 'زوج', 'marriage', 'spouse', 'wedding'],
+  },
+  {
+    id: 'sec_naturalization',
+    label: 'اكتساب الجنسية',
+    category: 'اكتساب الجنسية',
+    description: 'استمارات وطلبات اكتساب وإعادة ومنح الجنسية المرتبطة بالأشخاص والمذكرات.',
+    matchKeywords: ['اكتساب الجنسيه', 'طلب جنسيه', 'تجنس', 'منح الجنسيه', 'naturalization', 'citizenship'],
   },
   {
     id: 'sec_visas',
@@ -290,11 +331,18 @@ export const SECTION_DEFS: SectionDef[] = [
     matchKeywords: ['جواز', 'وثيقه سفر', 'مستند سفر', 'passport', 'mrz'],
   },
   {
+    id: 'sec_permits_memos',
+    label: 'التصاريح والمذكرات',
+    category: 'التصاريح والمذكرات والخطابات',
+    description: 'المذكرات الصادرة والواردة والخطابات الرسمية وطلبات التصاريح المرتبطة بالأشخاص.',
+    matchKeywords: ['تصريح', 'مذكره', 'خطاب', 'صادر', 'افاده', 'موافقه امنيه', 'permit', 'memo', 'letter'],
+  },
+  {
     id: 'sec_violations',
     label: 'المخالفات والترحيل',
     category: 'المخالفات والترحيل والبلاغات',
     description: 'المخالفات، أوامر الترحيل والإبعاد، البلاغات، وقوائم المنع والمحاضر.',
-    matchKeywords: ['مخالفه', 'ترحيل', 'ابعاد', 'بلاغ', 'منع', 'تعميم', 'ضبط', 'محضر', 'deport', 'violation'],
+    matchKeywords: ['مخالفه', 'ترحيل', 'ابعاد', 'بلاغ', 'منع', 'تعميم', 'ضبط', 'محضر', 'تزوير', 'deport', 'violation'],
   },
   {
     id: 'sec_ports',
@@ -315,6 +363,12 @@ export const SECTION_DEFS: SectionDef[] = [
 export interface ReviewDraft {
   source_kind: string;
   ocr_engine?: string;
+  ocr_mode?: 'dual_sequential' | 'single' | 'none';
+  form_type?: string;
+  arabic_text?: string;
+  english_text?: string;
+  pages_info?: PdfPageOcrSummary[];
+  pdf_pages_count?: number;
   needs_client_ocr?: boolean;
   suggested_category?: SuggestedCategory;
   summary: {
@@ -387,10 +441,12 @@ export type AppView =
   | 'admin'
   | 'guide'
   | 'sec_marriage'
+  | 'sec_naturalization'
   | 'sec_visas'
   | 'sec_yemeni_visas'
   | 'sec_residencies'
   | 'sec_passports'
+  | 'sec_permits_memos'
   | 'sec_violations'
   | 'sec_ports'
   | 'sec_transport';

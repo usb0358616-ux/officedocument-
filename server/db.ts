@@ -302,6 +302,37 @@ function initSchema(db: DatabaseSync): void {
 
     CREATE INDEX IF NOT EXISTS idx_documents_person ON documents(person_id);
     CREATE INDEX IF NOT EXISTS idx_documents_number ON documents(normalized_doc_number);
+
+    CREATE TABLE IF NOT EXISTS memos (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      memo_type TEXT NOT NULL DEFAULT 'مذكرة',
+      reference_number TEXT NOT NULL DEFAULT '',
+      normalized_reference TEXT NOT NULL DEFAULT '',
+      memo_date TEXT NOT NULL DEFAULT '',
+      direction TEXT NOT NULL DEFAULT 'وارد',
+      entity_id TEXT,
+      entity_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'قيد المتابعة',
+      summary TEXT NOT NULL DEFAULT '',
+      arabic_text TEXT NOT NULL DEFAULT '',
+      english_text TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      raw_item_id TEXT,
+      linked_person_ids_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      device_name TEXT NOT NULL,
+      version INTEGER NOT NULL DEFAULT 1,
+      deleted_at TEXT DEFAULT NULL,
+      deleted_by TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (entity_id) REFERENCES entities(id) ON DELETE SET NULL,
+      FOREIGN KEY (raw_item_id) REFERENCES raw_items(id) ON DELETE SET NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_memos_ref ON memos(normalized_reference);
+    CREATE INDEX IF NOT EXISTS idx_memos_date ON memos(memo_date);
+    CREATE INDEX IF NOT EXISTS idx_memos_type ON memos(memo_type);
   `);
 
   // Safe forward migration for existing DBs created before sha256_hash column
@@ -404,4 +435,24 @@ export function appendUniqueId(jsonStr: string | null | undefined, id: string): 
   const arr = parseJsonSafe<string[]>(jsonStr, []);
   if (id && !arr.includes(id)) arr.push(id);
   return JSON.stringify(arr);
+}
+
+export function getSystemSetting<T>(key: string, fallback: T): T {
+  const db = getDb();
+  const row = db.prepare('SELECT value FROM system_settings WHERE key = ?').get(key) as {value: string} | undefined;
+  if (!row) return fallback;
+  try {
+    return JSON.parse(row.value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function setSystemSetting(key: string, value: unknown): void {
+  const db = getDb();
+  db.prepare(`
+    INSERT INTO system_settings (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `).run(key, JSON.stringify(value), nowIso());
 }

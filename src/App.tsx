@@ -26,6 +26,7 @@ export default function App() {
   const [activeView, setActiveView] = useState<AppView>('dashboard');
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
   const [selectedRawId, setSelectedRawId] = useState<string | null>(null);
+  const [quickSearchQuery, setQuickSearchQuery] = useState<{q: string; nonce: number} | null>(null);
 
   const isOnline = useOnlineStatus();
   const [offlineQueueCount, setOfflineQueueCount] = useState(0);
@@ -198,6 +199,11 @@ export default function App() {
         pendingReviewCount={pendingReviewCount}
         pendingConflictsCount={pendingConflictsCount}
         sectionCounts={sectionCounts}
+        onQuickSearch={(q) => {
+          setSelectedPersonId(null);
+          setQuickSearchQuery({q, nonce: Date.now()});
+          setActiveView('search');
+        }}
       >
         {/* Global overdue backup reminder (>7 days) for Admin */}
         {user.role === 'admin' && backupBanner?.overdue && !backupBannerDismissed && activeView !== 'admin' && (
@@ -253,11 +259,13 @@ export default function App() {
           <SearchAndDossierView
             user={user}
             selectedPersonId={activeView === 'dossier' ? selectedPersonId : null}
+            initialSearch={quickSearchQuery}
             onSelectPerson={(id) => {
               setSelectedPersonId(id);
               setActiveView(id ? 'dossier' : 'search');
             }}
             onOpenRawReview={openRawReview}
+            onDataChanged={() => void refreshBadges()}
           />
         )}
 

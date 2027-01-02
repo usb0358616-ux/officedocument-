@@ -15,6 +15,7 @@ import {
   newId,
   nowIso,
   writeAuditLog,
+  getSystemSetting,
 } from './db.ts';
 
 function computeFileSha256(filePath: string): Promise<string> {
@@ -29,12 +30,30 @@ function computeFileSha256(filePath: string): Promise<string> {
 
 export async function createFullBackup(
   backupType: 'manual' | 'scheduled' | 'pre_restore',
-  createdBy: string
-): Promise<{id: string; filename: string; fileSize: number; sha256Hash: string; personsCount: number; eventsCount: number; rawFilesCount: number}> {
+  createdBy: string,
+  options?: {includeRawFiles?: boolean}
+): Promise<{
+  id: string;
+  filename: string;
+  fileSize: number;
+  sha256Hash: string;
+  personsCount: number;
+  eventsCount: number;
+  rawFilesCount: number;
+  includeRawFiles: boolean;
+}> {
   const db = getDb();
+  const includeRawFiles =
+    options?.includeRawFiles !== undefined
+      ? Boolean(options.includeRawFiles)
+      : backupType === 'scheduled'
+        ? Boolean(getSystemSetting<boolean>('backup_include_raw_files', false))
+        : false;
+
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const modeTag = includeRawFiles ? 'full_' : 'db_';
   const prefix = backupType === 'pre_restore' ? 'pre_restore_' : backupType === 'scheduled' ? 'auto_' : 'manual_';
-  const filename = `registry_backup_${prefix}${stamp}.zip`;
+  const filename = `registry_backup_${modeTag}${prefix}${stamp}.zip`;
   const zipPath = path.join(BACKUPS_DIR, filename);
   const tempDbCopy = path.join(BACKUPS_DIR, `.snapshot_${stamp}.db`);
 
@@ -45,6 +64,11 @@ export async function createFullBackup(
   const eventsCount = (db.prepare('SELECT COUNT(*) as c FROM events').get() as {c: number}).c;
   const rawFilesCount = (db.prepare('SELECT COUNT(*) as c FROM raw_items').get() as {c: number}).c;
 
+  // Lightweight index of raw vault files (keeps backups small without copying actual files)
+  const rawIndex = db
+    .prepare('SELECT id, original_filename, relative_path, sha256_hash, file_size, received_at FROM raw_items ORDER BY received_at DESC')
+    .all();
+
   await new Promise<void>((resolve, reject) => {
     const output = fs.createWriteStream(zipPath);
     const archive = new ZipArchive({zlib: {level: 6}});
@@ -54,7 +78,8 @@ export async function createFullBackup(
     archive.pipe(output);
 
     archive.file(tempDbCopy, {name: 'registry.db'});
-    if (fs.existsSync(RAW_VAULT_DIR)) {
+    archive.append(JSON.stringify(rawIndex, null, 2), {name: 'raw_vault_index.json'});
+    if (includeRawFiles && fs.existsSync(RAW_VAULT_DIR)) {
       archive.directory(RAW_VAULT_DIR, 'raw_vault');
     }
     archive.append(
@@ -62,6 +87,8 @@ export async function createFullBackup(
         {
           system: 'نظام السجل الموحد',
           backup_type: backupType,
+          backup_mode: includeRawFiles ? 'full_with_raw_files' : 'db_only',
+          raw_vault_dir: RAW_VAULT_DIR,
           created_at: nowIso(),
           created_by: createdBy,
           device_name: DEVICE_NAME,
@@ -92,15 +119,24 @@ export async function createFullBackup(
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
   `).run(id, filename, stat.size, sha256Hash, backupType, personsCount, eventsCount, rawFilesCount, createdBy, ts, ts, DEVICE_NAME);
 
-  writeAuditLog(null, createdBy, 'backup', 'backups', id, `إنشاء نسخة احتياطية (${backupType}): ${filename}`, {
-    file_size: stat.size,
-    sha256: sha256Hash,
-    persons: personsCount,
-    events: eventsCount,
-    raw_files: rawFilesCount,
-  });
+  writeAuditLog(
+    null,
+    createdBy,
+    'backup',
+    'backups',
+    id,
+    `إنشاء نسخة احتياطية ${includeRawFiles ? '(كاملة مع الملفات)' : '(قاعدة البيانات والفهرس فقط)'}: ${filename}`,
+    {
+      file_size: stat.size,
+      sha256: sha256Hash,
+      persons: personsCount,
+      events: eventsCount,
+      raw_files: rawFilesCount,
+      include_raw_files: includeRawFiles,
+    }
+  );
 
-  return {id, filename, fileSize: stat.size, sha256Hash, personsCount, eventsCount, rawFilesCount};
+  return {id, filename, fileSize: stat.size, sha256Hash, personsCount, eventsCount, rawFilesCount, includeRawFiles};
 }
 
 export async function verifyBackupZip(filename: string): Promise<{
@@ -128,7 +164,6 @@ export async function verifyBackupZip(filename: string): Promise<{
     | undefined;
   const expectedHash = rec?.sha256_hash || '';
 
-  // Backfill checksum if legacy backup had empty sha256_hash
   let checksumMatch: boolean | null = null;
   if (expectedHash) {
     checksumMatch = actualHash === expectedHash;
@@ -141,6 +176,8 @@ export async function verifyBackupZip(filename: string): Promise<{
   const hasDb = entries.some((e) => e.entryName === 'registry.db');
   const hasManifest = entries.some((e) => e.entryName === 'manifest.json');
   const rawEntriesCount = entries.filter((e) => !e.isDirectory && e.entryName.startsWith('raw_vault/')).length;
+  const modeDesc =
+    rawEntriesCount > 0 ? `${rawEntriesCount} ملف خام مرفق` : 'قاعدة البيانات وفهرس الملفات فقط — الملفات محفوظة في مسارها الأصلي';
 
   const ok = hasDb && checksumMatch !== false;
   const message = !hasDb
@@ -148,8 +185,8 @@ export async function verifyBackupZip(filename: string): Promise<{
     : checksumMatch === false
     ? 'تحذير حرج: بصمة SHA-256 لا تطابق النسخة المسجلة — قد يكون الملف تالفاً أو معدلاً'
     : checksumMatch === true
-    ? `النسخة سليمة 100% ومطابقة لبصمة SHA-256 (${rawEntriesCount} ملف خام)`
-    : `الأرشيف سليم ويحتوي قاعدة البيانات و(${rawEntriesCount} ملف خام) — تم تسجيل بصمة SHA-256 الآن`;
+    ? `النسخة سليمة 100% ومطابقة لبصمة SHA-256 (${modeDesc})`
+    : `الأرشيف سليم ويحتوي قاعدة البيانات (${modeDesc}) — تم تسجيل بصمة SHA-256 الآن`;
 
   return {
     ok,

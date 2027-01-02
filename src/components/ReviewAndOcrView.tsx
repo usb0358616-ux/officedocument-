@@ -28,6 +28,12 @@ import {
   type PreprocessResult,
 } from '../lib/imagePreprocess.ts';
 import {
+  renderPdfPagesInBrowser,
+  runDualPassOcrOnImage,
+  type LocalTessAssets,
+} from '../lib/pdfOcrClient.ts';
+import type {PdfPageOcrSummary} from '../types.ts';
+import {
   DOCUMENT_CATEGORIES,
   formatRawStatus,
   type AuthUser,
@@ -80,6 +86,14 @@ export function ReviewAndOcrView({
   const [targetCategory, setTargetCategory] = useState('');
   const [showProcessedInList, setShowProcessedInList] = useState(false);
 
+  // Dual-pass Arabic/English text state & PDF page splitting previews
+  const [arabicText, setArabicText] = useState('');
+  const [englishText, setEnglishText] = useState('');
+  const [textTab, setTextTab] = useState<'merged' | 'arabic' | 'english'>('merged');
+  const [pdfPages, setPdfPages] = useState<Array<{page: number; url?: string; dataUrl?: string}>>([]);
+  const [pdfPagesLoading, setPdfPagesLoading] = useState(false);
+  const [pagesInfo, setPagesInfo] = useState<PdfPageOcrSummary[]>([]);
+
   // Manual spreadsheet column mapping state
   const [showColMap, setShowColMap] = useState(false);
   const [colLoading, setColLoading] = useState(false);
@@ -119,6 +133,9 @@ export function ReviewAndOcrView({
     setSheetColumns([]);
     setSheetSamples([]);
     setColMapping({});
+    setPdfPages([]);
+    setPagesInfo([]);
+    setTextTab('merged');
     apiRequest<{item: RawItem}>(`/api/raw-items/${rawItemId}`)
       .then((res) => {
         setItem(res.item);
@@ -127,6 +144,9 @@ export function ReviewAndOcrView({
         setRows(d?.rows || []);
         setTargetCategory(d?.suggested_category?.category || 'مكاتبات ومذكرات عامة');
         setExtractedText(res.item.extracted_text || '');
+        setArabicText(d?.arabic_text || '');
+        setEnglishText(d?.english_text || '');
+        setPagesInfo(d?.pages_info || []);
         setOcrWords(res.item.ocr_words || []);
         if (d?.mrz?.line1 && d?.mrz?.line2) {
           setManualMrz(`${d.mrz.line1}\n${d.mrz.line2}`);
@@ -164,6 +184,16 @@ export function ReviewAndOcrView({
     };
   }, [item, isImageItem, prepOpts]);
 
+  const fetchLocalAssets = async (): Promise<LocalTessAssets> => {
+    try {
+      const net = await apiRequest<{local_tesseract_js?: LocalTessAssets}>('/api/system/network');
+      if (net.local_tesseract_js) return net.local_tesseract_js;
+    } catch {
+      // ignore
+    }
+    return {core_ready: false, langs: []};
+  };
+
   const runBrowserOcr = async () => {
     if (!item) return;
     setOcrRunning(true);
@@ -171,7 +201,7 @@ export function ReviewAndOcrView({
     setOcrProgress('جارٍ تهيئة الصورة محلياً...');
     setNotice(null);
     const trId = startTransfer({
-      label: `التعرف الضوئي OCR: ${item.original_filename}`,
+      label: `OCR مزدوج متسلسل (عربي ثم إنجليزي): ${item.original_filename}`,
       kind: 'ocr',
       progress: 5,
       detail: 'جارٍ تهيئة الصورة محلياً...',
@@ -181,71 +211,19 @@ export function ReviewAndOcrView({
       const prepped = await preprocessImageForOcr(rawUrl, prepOpts);
       setPrepResult(prepped);
 
-      setOcrPercent(15);
-      setOcrProgress('جارٍ تحميل محرك Tesseract.js المحلي (عربي + إنجليزي)...');
-      updateTransfer(trId, {progress: 15, detail: 'جارٍ تحميل محرك Tesseract.js...'});
+      const localAssets = await fetchLocalAssets();
+      const dual = await runDualPassOcrOnImage(prepped.dataUrl, localAssets, (detail, pct) => {
+        const mapped = Math.min(92, Math.max(8, pct));
+        setOcrPercent(mapped);
+        setOcrProgress(detail);
+        updateTransfer(trId, {progress: mapped, detail});
+      });
 
-      let localAssets: {core_ready: boolean; langs: string[]} = {core_ready: false, langs: []};
-      try {
-        const net = await apiRequest<{local_tesseract_js?: {core_ready: boolean; langs: string[]}}>('/api/system/network');
-        if (net.local_tesseract_js) localAssets = net.local_tesseract_js;
-      } catch {
-        // ignore network info lookup failure
-      }
-
-      const Tesseract = await import('tesseract.js');
-      const hasLocalLangs = localAssets.langs.includes('ara') && localAssets.langs.includes('eng');
-      const workerOptions: Record<string, unknown> = {
-        logger: (m: {status?: string; progress?: number}) => {
-          const p = typeof m.progress === 'number' ? Math.max(0, Math.min(1, m.progress)) : 0;
-          if (m.status === 'loading tesseract core' || m.status === 'initializing tesseract') {
-            const pct = 15 + Math.round(p * 15);
-            setOcrPercent(pct);
-            const msg = `جارٍ تجهيز نواة القراءة المحلية (${pct}%)...`;
-            setOcrProgress(msg);
-            updateTransfer(trId, {progress: pct, detail: msg});
-          } else if (m.status === 'loading language traineddata') {
-            const pct = 30 + Math.round(p * 20);
-            setOcrPercent(pct);
-            const msg = `جارٍ تحميل بيانات اللغة العربية والإنجليزية (${pct}%)...`;
-            setOcrProgress(msg);
-            updateTransfer(trId, {progress: pct, detail: msg});
-          } else if (m.status === 'recognizing text') {
-            const pct = 50 + Math.round(p * 42);
-            setOcrPercent(pct);
-            const msg = `جارٍ التعرف الضوئي على النص (${Math.round(p * 100)}%)...`;
-            setOcrProgress(msg);
-            updateTransfer(trId, {progress: pct, detail: msg});
-          }
-        },
-      };
-
-      if (localAssets.core_ready) {
-        workerOptions.workerPath = `${window.location.origin}/tesseract/worker.min.js`;
-        workerOptions.corePath = `${window.location.origin}/tesseract/tesseract-core-simd-lstm.wasm.js`;
-      }
-      if (hasLocalLangs) {
-        workerOptions.langPath = `${window.location.origin}/tessdata`;
-      }
-
-      const worker = await Tesseract.createWorker('ara+eng', 1, workerOptions);
-      let result;
-      try {
-        result = await worker.recognize(prepped.dataUrl);
-      } finally {
-        await worker.terminate();
-      }
-
-      const text = result.data.text || '';
-      const rawWords = ((result.data as unknown as {words?: Array<{text: string; bbox: {x0: number; y0: number; x1: number; y1: number}; confidence: number}>}).words || []);
-      const words: OcrWord[] = rawWords.map((w) => ({
-        text: w.text,
-        bbox: w.bbox,
-        conf: w.confidence || 0,
-      }));
-
-      setExtractedText(text);
-      setOcrWords(words);
+      setExtractedText(dual.mergedText);
+      setArabicText(dual.arabicText);
+      setEnglishText(dual.englishText);
+      setOcrWords(dual.words);
+      if (dual.mrzText && !manualMrz.trim()) setManualMrz(dual.mrzText);
 
       setOcrPercent(95);
       setOcrProgress('جارٍ حفظ النتائج وتحديث مقترحات المراجعة...');
@@ -254,10 +232,13 @@ export function ReviewAndOcrView({
       const saved = await apiRequest<{draft: ReviewDraft}>(`/api/raw-items/${item.id}/ocr-result`, {
         method: 'POST',
         body: JSON.stringify({
-          text,
-          words,
+          text: dual.mergedText,
+          arabic_text: dual.arabicText,
+          english_text: dual.englishText,
+          ocr_mode: 'dual_sequential',
+          words: dual.words,
           engine: 'browser_tesseract',
-          mrz_text: manualMrz.trim() || undefined,
+          mrz_text: (manualMrz.trim() || dual.mrzText) || undefined,
         }),
       });
       setDraft(saved.draft);
@@ -266,20 +247,155 @@ export function ReviewAndOcrView({
         setTargetCategory(saved.draft.suggested_category.category);
       }
       setOcrPercent(100);
-      completeTransfer(trId, `اكتملت القراءة (${words.length} كلمة)`);
+      completeTransfer(trId, `اكتملت القراءة المزدوجة (${dual.words.length} كلمة)`);
       setNotice({
         type: 'ok',
         text: prepped.qualityWarnings.length
-          ? `اكتملت القراءة مع تنبيه جودة: ${prepped.qualityWarnings.join(' · ')}`
-          : `اكتملت القراءة الضوئية بنجاح (${words.length} كلمة) وتم تحديث شاشة المراجعة.`,
+          ? `اكتملت القراءة المتسلسلة (عربي ثم إنجليزي) مع تنبيه جودة: ${prepped.qualityWarnings.join(' · ')}`
+          : `اكتملت القراءة المزدوجة المتسلسلة بنجاح (عربي ثم إنجليزي ثم MRZ) وتم تحديث شاشة المراجعة.`,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       failTransfer(trId, 'تعذر تشغيل OCR المحلي');
       setNotice({
         type: 'err',
-        text: `تعذر تشغيل OCR المحلي في المتصفح (شغّل scripts/fetch-tessdata.bat لتضمين حزم ara وeng محلياً للعمل بدون إنترنت بالكامل). يمكنك إدخال/لصق النص أو أسطر MRZ يدوياً أدناه. ${msg}`,
+        text: `تعذر تشغيل OCR المحلي في المتصفح (تأكد من وجود حزم ara وeng محلياً). يمكنك لصق النص أو أسطر MRZ يدوياً أدناه. ${msg}`,
       });
+    } finally {
+      setOcrRunning(false);
+      setOcrProgress('');
+      setOcrPercent(null);
+    }
+  };
+
+  const loadPdfPagePreviews = async (): Promise<Array<{page: number; url?: string; dataUrl?: string}>> => {
+    if (!item) return [];
+    setPdfPagesLoading(true);
+    try {
+      const res = await apiRequest<{pages_count: number; pages: Array<{page: number; url: string}>}>(
+        `/api/raw-items/${item.id}/pdf-pages`
+      );
+      if (res.pages && res.pages.length > 0) {
+        const list = res.pages.map((p) => ({page: p.page, url: buildAuthedFileUrl(p.url)}));
+        setPdfPages(list);
+        return list;
+      }
+    } catch {
+      // Fallback to browser pdfjs-dist canvas rendering
+    }
+    try {
+      const pdfUrl = buildAuthedFileUrl(`/api/raw-items/${item.id}/file`);
+      const rendered = await renderPdfPagesInBrowser(pdfUrl, 10, 1.8);
+      setPdfPages(rendered);
+      return rendered;
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر تقسيم صفحات PDF إلى صور.',
+      });
+      return [];
+    } finally {
+      setPdfPagesLoading(false);
+    }
+  };
+
+  const runPdfSplitAndDualOcr = async () => {
+    if (!item) return;
+    setOcrRunning(true);
+    setOcrPercent(3);
+    setOcrProgress('جارٍ تقسيم ملف PDF إلى صور منفصلة لكل صفحة...');
+    setNotice(null);
+    const trId = startTransfer({
+      label: `تقسيم PDF وOCR مزدوج: ${item.original_filename}`,
+      kind: 'ocr',
+      progress: 3,
+      detail: 'تقسيم الصفحات إلى صور...',
+    });
+    try {
+      const pages = pdfPages.length > 0 ? pdfPages : await loadPdfPagePreviews();
+      if (pages.length === 0) {
+        throw new Error('لم يتم العثور على صفحات قابلة للقراءة داخل ملف PDF.');
+      }
+
+      const localAssets = await fetchLocalAssets();
+      const collectedAr: string[] = [];
+      const collectedEn: string[] = [];
+      const collectedMerged: string[] = [];
+      const collectedMrz: string[] = [];
+      const collectedWords: OcrWord[] = [];
+      const collectedInfo: PdfPageOcrSummary[] = [];
+
+      for (let i = 0; i < pages.length; i++) {
+        const pg = pages[i];
+        const basePct = 10 + Math.round((i / pages.length) * 80);
+        const spanPct = Math.round(80 / pages.length);
+        setOcrPercent(basePct);
+        setOcrProgress(`الصفحة ${pg.page}/${pages.length}: تجهيز الصورة...`);
+        const src = pg.dataUrl || pg.url || '';
+        const prepped = await preprocessImageForOcr(src, {...DEFAULT_PREPROCESS, upscale: true});
+        const dual = await runDualPassOcrOnImage(prepped.dataUrl, localAssets, (detail, pct) => {
+          const cur = basePct + Math.round((pct / 100) * spanPct);
+          setOcrPercent(Math.min(92, cur));
+          const msg = `الصفحة ${pg.page}/${pages.length} — ${detail}`;
+          setOcrProgress(msg);
+          updateTransfer(trId, {progress: Math.min(92, cur), detail: msg});
+        });
+
+        if (dual.arabicText.trim()) collectedAr.push(`=== صفحة ${pg.page} ===\n${dual.arabicText}`);
+        if (dual.englishText.trim()) collectedEn.push(`=== Page ${pg.page} ===\n${dual.englishText}`);
+        collectedMerged.push(`=== صفحة ${pg.page} ===\n${dual.mergedText}`);
+        if (dual.mrzText.trim()) collectedMrz.push(dual.mrzText.trim());
+        collectedWords.push(...dual.words);
+        collectedInfo.push({
+          page: pg.page,
+          arabic_text: dual.arabicText,
+          english_text: dual.englishText,
+          mrz_found: Boolean(dual.mrzText.trim()),
+        });
+      }
+
+      const finalAr = collectedAr.join('\n\n');
+      const finalEn = collectedEn.join('\n\n');
+      const finalMerged = collectedMerged.join('\n\n');
+      const finalMrz = collectedMrz[0] || manualMrz.trim();
+
+      setArabicText(finalAr);
+      setEnglishText(finalEn);
+      setExtractedText(finalMerged);
+      setPagesInfo(collectedInfo);
+      setOcrWords(collectedWords);
+      if (finalMrz && !manualMrz.trim()) setManualMrz(finalMrz);
+
+      setOcrPercent(95);
+      setOcrProgress('جارٍ حفظ نتائج الصفحات واكتشاف نوع المستند...');
+      const saved = await apiRequest<{draft: ReviewDraft}>(`/api/raw-items/${item.id}/ocr-result`, {
+        method: 'POST',
+        body: JSON.stringify({
+          text: finalMerged,
+          arabic_text: finalAr,
+          english_text: finalEn,
+          pages_info: collectedInfo,
+          ocr_mode: 'dual_sequential',
+          words: collectedWords.slice(0, 600),
+          engine: 'browser_tesseract',
+          mrz_text: finalMrz || undefined,
+        }),
+      });
+      setDraft(saved.draft);
+      setRows(saved.draft.rows || []);
+      if (saved.draft.suggested_category?.category) {
+        setTargetCategory(saved.draft.suggested_category.category);
+      }
+      setOcrPercent(100);
+      completeTransfer(trId, `تمت قراءة ${pages.length} صفحة بنجاح`);
+      setNotice({
+        type: 'ok',
+        text: `تم تقسيم وقراءة ${pages.length} صفحة بنجاح (عربي ثم إنجليزي ثم MRZ لكل صفحة).${saved.draft.form_type ? ` نوع المستند: ${saved.draft.form_type}.` : ''}`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر تقسيم وقراءة PDF';
+      failTransfer(trId, msg);
+      setNotice({type: 'err', text: msg});
     } finally {
       setOcrRunning(false);
       setOcrProgress('');
@@ -773,6 +889,16 @@ export function ReviewAndOcrView({
               <span className="rounded border border-[#BBF7D0] bg-[#ECFDF3] px-2.5 py-0.5 text-xs font-bold text-[#166534]">
                 {draft.suggested_category?.category || targetCategory || 'مكاتبات ومذكرات عامة'}
               </span>
+              {draft.form_type && (
+                <span className="rounded border border-[#C9C0AF] bg-white px-2.5 py-0.5 text-xs font-semibold text-[#16243E]">
+                  نوع المستند: {draft.form_type}
+                </span>
+              )}
+              {draft.ocr_mode === 'dual_sequential' && (
+                <span className="rounded border border-[#BBF7D0] bg-white px-2 py-0.5 text-[11px] font-medium text-[#166534]">
+                  مسح متسلسل (عربي ثم إنجليزي)
+                </span>
+              )}
               {draft.suggested_category && (
                 <span className="text-[11px] font-mono text-[#525B6B] tabular-nums">
                   (ثقة {draft.suggested_category.confidence}%)
@@ -959,54 +1085,132 @@ export function ReviewAndOcrView({
               <div>
                 <strong>
                   {draft.needs_client_ocr
-                    ? 'ملف PDF مصوّر بالماسح الضوئي — يتطلب تشغيل OCR لاستخراج النص'
-                    : 'ملف PDF مصوّر بالماسح الضوئي — تم استخراج النص عبر Tesseract'}
+                    ? 'ملف PDF مصوّر بالماسح الضوئي (بدون طبقة نص) — سيتم تقسيمه إلى صور وقراءة كل صفحة'
+                    : 'ملف PDF مصوّر بالماسح الضوئي — تم استخراج النص بمسح متسلسل (عربي ثم إنجليزي)'}
                 </strong>
                 <div className="mt-0.5 text-[#9A3412]/85">
-                  {draft.needs_client_ocr
-                    ? 'للقراءة التلقائية على Termux نفّذ الأمر (pkg install poppler) مرة واحدة لتمكين pdftoppm مع Tesseract، أو الصق النص / أسطر MRZ يدوياً أدناه.'
-                    : 'يمكنك إعادة تشغيل OCR أو تعديل النص المستخرج وإعادة تحليل المقترحات أدناه.'}
+                  يُشغَّل المسح الضوئي على مرحلتين منفصلتين: أولاً العربي فقط (ara)، ثم الإنجليزي والأرقام فقط (eng)، ثم فحص MRZ لتجنب تداخل الحروف.
                 </div>
               </div>
             </div>
             {canEdit && (
-              <button
-                type="button"
-                disabled={ocrRunning}
-                onClick={() => void rerunServerPdfOcr()}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[#16243E] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0F1A2E] disabled:opacity-60 cursor-pointer shrink-0"
-              >
-                <ScanText className="w-3.5 h-3.5" />
-                <span>{ocrRunning ? 'جارٍ تشغيل OCR...' : 'إعادة تشغيل OCR (Tesseract + poppler)'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={ocrRunning || pdfPagesLoading}
+                  onClick={() => void loadPdfPagePreviews()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#16243E] bg-white px-3 py-1.5 text-xs font-medium text-[#16243E] hover:bg-[#EFEAE0] disabled:opacity-60 cursor-pointer"
+                >
+                  <span>{pdfPagesLoading ? 'جارٍ التقسيم...' : 'معاينة الصفحات كصور'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={ocrRunning}
+                  onClick={() => void runPdfSplitAndDualOcr()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-[#16243E] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#0F1A2E] disabled:opacity-60 cursor-pointer"
+                >
+                  <ScanText className="w-3.5 h-3.5" />
+                  <span>{ocrRunning ? 'جارٍ القراءة...' : 'تقسيم PDF وقراءة (عربي ثم إنجليزي)'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={ocrRunning}
+                  onClick={() => void rerunServerPdfOcr()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#C9C0AF] bg-white px-3 py-1.5 text-xs font-medium text-[#525B6B] hover:bg-[#F7F4EE] disabled:opacity-60 cursor-pointer"
+                >
+                  <span>إعادة فحص الخادم</span>
+                </button>
+              </div>
             )}
           </div>
 
           {ocrRunning && (
             <ProgressBar
               percent={ocrPercent}
-              label="تقدم OCR لملف PDF الممسوح"
+              label="تقدم التقسيم والقراءة المزدوجة (عربي ← إنجليزي ← MRZ)"
               detail={ocrProgress || 'جارٍ تحويل الصفحات وقراءة النصوص...'}
               showBytes={false}
               tone="navy"
             />
           )}
 
+          {/* Rendered PDF Page Thumbnails */}
+          {pdfPages.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold text-[#16243E]">
+                صفحات الملف المُحوّلة إلى صور ({pdfPages.length} صفحة):
+              </div>
+              <div className="flex gap-3 overflow-x-auto pb-2">
+                {pdfPages.map((pg) => (
+                  <div key={pg.page} className="shrink-0 w-32 rounded border border-[#C9C0AF] bg-white p-1.5 text-center">
+                    <img
+                      src={pg.dataUrl || pg.url}
+                      alt={`صفحة ${pg.page}`}
+                      className="w-full h-40 object-contain bg-[#FAF8F4] rounded"
+                    />
+                    <div className="mt-1 text-[10px] font-medium text-[#525B6B]">
+                      صفحة {pg.page}
+                      {pagesInfo.some((x) => x.page === pg.page && x.mrz_found) ? ' · MRZ' : ''}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Dual Language Tabs */}
+          <div className="flex items-center gap-1 bg-white/80 p-1 rounded-md border border-[#FED7AA] w-fit text-xs">
+            <button
+              type="button"
+              onClick={() => setTextTab('merged')}
+              className={`px-3 py-1 rounded font-medium cursor-pointer ${textTab === 'merged' ? 'bg-[#16243E] text-white' : 'text-[#525B6B]'}`}
+            >
+              النص المدمج
+            </button>
+            <button
+              type="button"
+              onClick={() => setTextTab('arabic')}
+              className={`px-3 py-1 rounded font-medium cursor-pointer ${textTab === 'arabic' ? 'bg-[#16243E] text-white' : 'text-[#525B6B]'}`}
+            >
+              النص العربي فقط
+            </button>
+            <button
+              type="button"
+              onClick={() => setTextTab('english')}
+              className={`px-3 py-1 rounded font-medium cursor-pointer ${textTab === 'english' ? 'bg-[#16243E] text-white' : 'text-[#525B6B]'}`}
+            >
+              النص الإنجليزي والأرقام
+            </button>
+          </div>
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
             <div>
-              <label className="block text-[11px] font-medium text-[#525B6B] mb-1">النص المستخرج من صفحات PDF</label>
+              <label className="block text-[11px] font-medium text-[#525B6B] mb-1">
+                {textTab === 'arabic'
+                  ? 'النص العربي المستخرج (من مرحلة ara فقط)'
+                  : textTab === 'english'
+                  ? 'النص الإنجليزي والأرقام المستخرجة (من مرحلة eng فقط)'
+                  : 'النص المستخرج المدمج من صفحات PDF'}
+              </label>
               <textarea
-                rows={4}
-                value={extractedText}
-                onChange={(e) => setExtractedText(e.target.value)}
-                placeholder="الصق النص المستخرج يدوياً أو شغّل إعادة OCR أعلاه..."
-                className="w-full rounded-md border border-[#C9C0AF] bg-white p-2.5 text-xs text-[#16243E]"
+                rows={5}
+                dir={textTab === 'english' ? 'ltr' : 'rtl'}
+                value={textTab === 'arabic' ? arabicText : textTab === 'english' ? englishText : extractedText}
+                onChange={(e) => {
+                  if (textTab === 'arabic') setArabicText(e.target.value);
+                  else if (textTab === 'english') setEnglishText(e.target.value);
+                  else setExtractedText(e.target.value);
+                }}
+                placeholder="اضغط «تقسيم PDF وقراءة (عربي ثم إنجليزي)» أعلاه أو الصق النص يدوياً..."
+                className={`w-full rounded-md border border-[#C9C0AF] bg-white p-2.5 text-xs text-[#16243E] ${
+                  textTab === 'english' ? 'font-mono text-left' : ''
+                }`}
               />
             </div>
             <div className="space-y-2">
               <label className="block text-[11px] font-medium text-[#525B6B] mb-1">أسطر MRZ (اختياري للتحقق الفوري)</label>
               <textarea
-                rows={2}
+                rows={3}
                 dir="ltr"
                 value={manualMrz}
                 onChange={(e) => setManualMrz(e.target.value)}

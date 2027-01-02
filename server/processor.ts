@@ -5,7 +5,18 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import * as XLSX from 'xlsx';
 import mammoth from 'mammoth';
-import {getDb, newId, nowIso, RAW_VAULT_DIR, WORKING_DIR, DEVICE_NAME, parseJsonSafe} from './db.ts';
+import {
+  getDb,
+  newId,
+  nowIso,
+  RAW_VAULT_DIR,
+  WORKING_DIR,
+  DEVICE_NAME,
+  parseJsonSafe,
+  appendUniqueId,
+  getSystemSetting,
+  writeAuditLog,
+} from './db.ts';
 import {
   normalizeArabic,
   normalizeEnglish,
@@ -21,6 +32,9 @@ import {
   parseAndValidateDate,
   parseMrzFromText,
   extractStructuredHighlights,
+  cleanArabicOcrLines,
+  cleanEnglishOcrLines,
+  mergeDualLanguageText,
   type SuggestedCorrection,
   type MrzParseResult,
   type ExtractedEntities,
@@ -55,6 +69,9 @@ export interface ReviewRow {
     date_of_birth: string;
     gender: string;
     passport_expiry: string;
+    place_of_birth?: string;
+    occupation?: string;
+    phone?: string;
     entity_name: string;
     event_type: string;
     event_date: string;
@@ -72,9 +89,23 @@ export interface SuggestedCategory {
   alternatives: Array<{category: string; confidence: number; matched_keywords: string[]}>;
 }
 
+export interface PdfPageOcrSummary {
+  page: number;
+  form_type?: string;
+  arabic_text: string;
+  english_text: string;
+  mrz_found?: boolean;
+}
+
 export interface ReviewDraft {
   source_kind: 'excel' | 'csv' | 'docx' | 'pdf_text' | 'image_ocr' | 'pdf_scanned' | 'text';
   ocr_engine?: 'tesseract_cli' | 'browser_tesseract' | 'none';
+  ocr_mode?: 'dual_sequential' | 'single' | 'none';
+  form_type?: string;
+  arabic_text?: string;
+  english_text?: string;
+  pages_info?: PdfPageOcrSummary[];
+  pdf_pages_count?: number;
   needs_client_ocr?: boolean;
   suggested_category?: SuggestedCategory;
   summary: {
@@ -90,14 +121,19 @@ export interface ReviewDraft {
   mrz?: MrzParseResult | null;
   highlights?: ExtractedEntities | null;
   cross_file_notes: string[];
+  auto_commit_mode?: 'full' | 'partial' | 'none';
+  auto_committed_count?: number;
+  remaining_for_review?: number;
 }
 
 export const DOCUMENT_CATEGORIES = [
   'طلبات الزواج',
+  'اكتساب الجنسية',
   'التأشيرات',
   'تأشيرات اليمنيين',
   'الإقامات',
   'الجوازات والوثائق',
+  'التصاريح والمذكرات والخطابات',
   'المخالفات والترحيل والبلاغات',
   'حركة المنافذ والرحلات',
   'مكاتب النقل',
@@ -109,6 +145,11 @@ const CATEGORY_RULES: Array<{category: string; arKeywords: string[]; enKeywords:
     category: 'طلبات الزواج',
     arKeywords: ['زواج', 'موافقة زواج', 'طلب زواج', 'عقد زواج', 'زوجة', 'زوج', 'زيجة', 'مأذون', 'خطوبة', 'نكاح', 'حالة اجتماعية', 'قران', 'مصاهرة'],
     enKeywords: ['marriage', 'spouse', 'wedding', 'wife', 'husband', 'marital'],
+  },
+  {
+    category: 'اكتساب الجنسية',
+    arKeywords: ['اكتساب الجنسية', 'طلب جنسية', 'تجنس', 'منح الجنسية', 'تجنيس', 'الجنسية اليمنية', 'إعادة الجنسية', 'اعادة الجنسية', 'استرداد الجنسية', 'شهادة جنسية'],
+    enKeywords: ['naturalization', 'citizenship', 'nationality acquisition', 'grant nationality'],
   },
   {
     category: 'تأشيرات اليمنيين',
@@ -135,7 +176,7 @@ const CATEGORY_RULES: Array<{category: string; arKeywords: string[]; enKeywords:
   },
   {
     category: 'الإقامات',
-    arKeywords: ['إقامة', 'اقامة', 'تجديد إقامة', 'تجديد اقامه', 'نقل كفالة', 'كفيل', 'مقيم', 'تصريح إقامة', 'هوية مقيم', 'كرت إقامة', 'إقامة عمل', 'إقامة دراسية', 'مقيمين'],
+    arKeywords: ['إقامة', 'اقامة', 'إقامات', 'اقامات', 'تجديد إقامة', 'تجديد اقامه', 'تجديد اقامات', 'موافقة امنيه للاقامة', 'نقل كفالة', 'كفيل', 'مقيم', 'تصريح إقامة', 'هوية مقيم', 'كرت إقامة', 'إقامة عمل', 'إقامة دراسية', 'مقيمين'],
     enKeywords: ['residency', 'residence', 'resident', 'iqama', 'sponsor', 'stay permit', 'work permit'],
   },
   {
@@ -145,8 +186,8 @@ const CATEGORY_RULES: Array<{category: string; arKeywords: string[]; enKeywords:
   },
   {
     category: 'المخالفات والترحيل والبلاغات',
-    arKeywords: ['مخالفة', 'مخالفين', 'ترحيل', 'مرحل', 'إبعاد', 'ابعاد', 'بلاغ', 'منع سفر', 'قائمة منع', 'تعميم', 'ضبط', 'محضر', 'تحري', 'توقيف', 'متهم', 'غرامة', 'تسلل', 'مطلوب', 'محتجز', 'محتجزة'],
-    enKeywords: ['violation', 'deport', 'deportation', 'ban', 'watchlist', 'arrest', 'fine', 'alert', 'report', 'blacklist'],
+    arKeywords: ['مخالفة', 'مخالفين', 'ترحيل', 'مرحل', 'إبعاد', 'ابعاد', 'بلاغ', 'منع سفر', 'قائمة منع', 'تعميم', 'ضبط', 'محضر', 'تحري', 'توقيف', 'متهم', 'غرامة', 'تسلل', 'مطلوب', 'محتجز', 'محتجزة', 'تزوير', 'مزور'],
+    enKeywords: ['violation', 'deport', 'deportation', 'ban', 'watchlist', 'arrest', 'fine', 'alert', 'report', 'blacklist', 'forgery'],
   },
   {
     category: 'حركة المنافذ والرحلات',
@@ -155,8 +196,13 @@ const CATEGORY_RULES: Array<{category: string; arKeywords: string[]; enKeywords:
   },
   {
     category: 'الجوازات والوثائق',
-    arKeywords: ['جواز سفر', 'جوازات', 'جواز', 'تجديد جواز', 'إصدار جواز', 'اصدار جواز', 'بدل فاقد', 'بدل تالف', 'وثيقة سفر', 'تذكرة مرور', 'صلاحية الجواز', 'صفحة البيانات'],
-    enKeywords: ['passport', 'travel document', 'mrz', 'reissue', 'lost passport', 'renewal'],
+    arKeywords: ['جواز سفر', 'جوازات', 'جواز', 'تجديد جواز', 'إصدار جواز', 'اصدار جواز', 'بدل فاقد', 'بدل تالف', 'وثيقة سفر', 'تذكرة مرور', 'صلاحية الجواز', 'صفحة البيانات', 'بطاقه عسكريه', 'بطاقة عسكرية', 'بطاقة هوية'],
+    enKeywords: ['passport', 'travel document', 'mrz', 'reissue', 'lost passport', 'renewal', 'id card'],
+  },
+  {
+    category: 'التصاريح والمذكرات والخطابات',
+    arKeywords: ['تصريح', 'تصاريح', 'مذكرة صادر', 'مذكرة وارد', 'مذكرة', 'مذكرات', 'خطاب', 'موافقة أمنية', 'موافقة امنية', 'إفادة', 'افادة', 'تسليم المذكرة', 'تم تسليم', 'تم اتسليم', 'صادر', 'استمارة'],
+    enKeywords: ['permit', 'clearance', 'official letter', 'memo', 'outgoing', 'incoming letter', 'form'],
   },
   {
     category: 'مكاتبات ومذكرات عامة',
@@ -164,6 +210,24 @@ const CATEGORY_RULES: Array<{category: string; arKeywords: string[]; enKeywords:
     enKeywords: ['memo', 'letter', 'correspondence', 'notice', 'subject'],
   },
 ];
+
+export function detectDocumentFormType(filename: string, rawText: string, mrz: MrzParseResult | null): string {
+  const hay = normalizeArabic(`${filename || ''} ${rawText || ''}`);
+  const hayLow = `${filename || ''} ${rawText || ''}`.toLowerCase();
+  if (mrz?.found) return 'صفحة جواز سفر (MRZ)';
+  if (hay.includes('اكتساب الجنسيه') || hay.includes('طلب جنسيه') || hay.includes('تجنس') || hayLow.includes('naturalization')) return 'استمارة طلب اكتساب الجنسية';
+  if (hay.includes('طلب زواج') || hay.includes('موافقه زواج') || hay.includes('عقد زواج')) return 'استمارة طلب زواج';
+  if (hay.includes('تجديد اقام')) return 'استمارة طلب تجديد إقامة';
+  if (hay.includes('اقام') && (hay.includes('استماره') || hay.includes('طلب') || hay.includes('موافقه امنيه'))) return 'استمارة طلب إقامة وموافقة أمنية';
+  if (hay.includes('طلب تاشير') || (hay.includes('استماره') && hay.includes('تاشير'))) return 'استمارة طلب تأشيرة';
+  if (hay.includes('محضر ضبط') || hay.includes('ضبط جواز')) return 'محضر ضبط رسمي';
+  if (hay.includes('بطاقه عسكريه') || hay.includes('البطاقه العسكريه')) return 'بطاقة عسكرية / هوية';
+  if (hay.includes('تصريح')) return 'طلب تصريح';
+  if (hay.includes('تزوير')) return 'مذكرة تزوير / بلاغ';
+  if (hay.includes('مذكره صادر') || hay.includes('مذكره') || hay.includes('خطاب') || hay.includes('تم تسليم')) return 'مذكرة / خطاب رسمي';
+  if (hay.includes('جواز') || hayLow.includes('passport')) return 'وثيقة جواز سفر';
+  return 'مستند عام';
+}
 
 export function suggestDocumentCategory(
   rawText: string,
@@ -301,75 +365,224 @@ export async function checkTesseractCli(): Promise<{available: boolean; version?
   }
 }
 
-export async function runTesseractCli(imagePath: string): Promise<{text: string; words: Array<{text: string; bbox: {x0: number; y0: number; x1: number; y1: number}; conf: number}>} | null> {
+async function runSingleLangTesseractTsv(
+  imagePath: string,
+  lang: string
+): Promise<{text: string; words: Array<{text: string; bbox: {x0: number; y0: number; x1: number; y1: number}; conf: number}>}> {
+  const {stdout} = await execFileAsync('tesseract', [imagePath, 'stdout', '-l', lang, '--oem', '1', 'tsv'], {
+    timeout: 60000,
+    maxBuffer: 15 * 1024 * 1024,
+  });
+  const lines = stdout.split(/\r?\n/);
+  const words: Array<{text: string; bbox: {x0: number; y0: number; x1: number; y1: number}; conf: number}> = [];
+  const groupedLines: string[] = [];
+  let currentLineKey = '';
+  let currentLineWords: string[] = [];
+
+  const flushLine = () => {
+    if (currentLineWords.length > 0) {
+      groupedLines.push(currentLineWords.join(' '));
+      currentLineWords = [];
+    }
+  };
+
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split('\t');
+    if (cols.length < 12) continue;
+    const level = Number(cols[0]);
+    if (level !== 5) continue;
+    const lineKey = `${cols[1]}:${cols[2]}:${cols[3]}:${cols[4]}`;
+    const left = Number(cols[6]);
+    const top = Number(cols[7]);
+    const width = Number(cols[8]);
+    const height = Number(cols[9]);
+    const conf = Number(cols[10]);
+    const word = cols.slice(11).join('\t').trim();
+    if (!word) continue;
+    if (lineKey !== currentLineKey) {
+      flushLine();
+      currentLineKey = lineKey;
+    }
+    words.push({text: word, bbox: {x0: left, y0: top, x1: left + width, y1: top + height}, conf});
+    currentLineWords.push(word);
+  }
+  flushLine();
+  return {text: groupedLines.join('\n').trim(), words};
+}
+
+export async function runTesseractCli(imagePath: string): Promise<{
+  text: string;
+  arabicText: string;
+  englishText: string;
+  mrzText: string;
+  words: Array<{text: string; bbox: {x0: number; y0: number; x1: number; y1: number}; conf: number}>;
+} | null> {
   const status = await checkTesseractCli();
   if (!status.available) return null;
   const resolved = path.resolve(imagePath);
-  const langArg = status.langs.includes('ara') && status.langs.includes('eng') ? 'ara+eng' : status.langs.includes('ara') ? 'ara' : status.langs.includes('eng') ? 'eng' : 'eng';
   try {
-    const {stdout} = await execFileAsync('tesseract', [resolved, 'stdout', '-l', langArg, 'tsv'], {
-      timeout: 60000,
-      maxBuffer: 15 * 1024 * 1024,
-    });
-    const lines = stdout.split(/\r?\n/);
-    const words: Array<{text: string; bbox: {x0: number; y0: number; x1: number; y1: number}; conf: number}> = [];
-    const textParts: string[] = [];
-    for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split('\t');
-      if (cols.length < 12) continue;
-      const level = Number(cols[0]);
-      if (level !== 5) continue;
-      const left = Number(cols[6]);
-      const top = Number(cols[7]);
-      const width = Number(cols[8]);
-      const height = Number(cols[9]);
-      const conf = Number(cols[10]);
-      const word = cols.slice(11).join('\t').trim();
-      if (!word) continue;
-      words.push({text: word, bbox: {x0: left, y0: top, x1: left + width, y1: top + height}, conf});
-      textParts.push(word);
+    // Sequential dual-pass OCR: run Arabic ONLY first, then English ONLY — avoids garbled mixed ara+eng output!
+    let rawArabic = '';
+    let rawEnglish = '';
+    let mrzText = '';
+    let words: Array<{text: string; bbox: {x0: number; y0: number; x1: number; y1: number}; conf: number}> = [];
+
+    if (status.langs.includes('ara')) {
+      const araRes = await runSingleLangTesseractTsv(resolved, 'ara');
+      rawArabic = araRes.text;
+      words = araRes.words;
     }
-    // Also grab plain text preserving line breaks
-    const {stdout: plainText} = await execFileAsync('tesseract', [resolved, 'stdout', '-l', langArg], {
-      timeout: 60000,
-      maxBuffer: 15 * 1024 * 1024,
-    });
-    return {text: plainText || textParts.join(' '), words};
+
+    if (status.langs.includes('eng')) {
+      const engRes = await runSingleLangTesseractTsv(resolved, 'eng');
+      rawEnglish = engRes.text;
+      if (words.length === 0) words = engRes.words;
+      else if (words.length < 600) words = [...words, ...engRes.words.filter((w) => w.conf >= 55 && /[A-Za-z0-9<]/.test(w.text))].slice(0, 1000);
+
+      // Targeted MRZ whitelist pass on English only when needed
+      const initialMrz = parseMrzFromText(rawEnglish);
+      if (!initialMrz || !initialMrz.all_checks_valid) {
+        try {
+          const {stdout: mrzStdout} = await execFileAsync(
+            'tesseract',
+            [
+              resolved,
+              'stdout',
+              '-l',
+              'eng',
+              '--oem',
+              '1',
+              '--psm',
+              '6',
+              '-c',
+              'tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<',
+            ],
+            {timeout: 40000, maxBuffer: 8 * 1024 * 1024}
+          );
+          const candidateMrz = (mrzStdout || '').trim();
+          if (candidateMrz) {
+            const retryMrz = parseMrzFromText(candidateMrz);
+            if (retryMrz && (!initialMrz || (retryMrz.all_checks_valid && !initialMrz.all_checks_valid))) {
+              mrzText = `${retryMrz.line1}\n${retryMrz.line2}`;
+            }
+          }
+        } catch {
+          // non-fatal
+        }
+      } else if (initialMrz) {
+        mrzText = `${initialMrz.line1}\n${initialMrz.line2}`;
+      }
+    }
+
+    const arabicText = cleanArabicOcrLines(rawArabic);
+    const englishText = cleanEnglishOcrLines(rawEnglish);
+    const text = mergeDualLanguageText(arabicText, englishText, mrzText);
+    return {text, arabicText, englishText, mrzText, words};
   } catch {
     return null;
   }
 }
 
-export async function runScannedPdfOcrCli(pdfPath: string): Promise<{text: string; words: Array<{text: string; bbox: {x0: number; y0: number; x1: number; y1: number}; conf: number}>} | null> {
+export async function renderPdfPagesToImages(pdfPath: string, outDir: string, maxPages = 10, dpi = 200): Promise<string[]> {
+  fs.mkdirSync(outDir, {recursive: true});
+  const resolvedPdf = path.resolve(pdfPath);
+  // Check cached PNGs first
+  const existing = fs
+    .readdirSync(outDir)
+    .filter((f) => /^page[-_]\d+\.png$/i.test(f))
+    .sort()
+    .map((f) => path.join(outDir, f));
+  if (existing.length > 0) return existing;
+
+  // Engine 1: pdftoppm (poppler-utils)
+  try {
+    const outPrefix = path.join(outDir, 'page');
+    await execFileAsync('pdftoppm', ['-png', '-r', String(dpi), '-f', '1', '-l', String(maxPages), resolvedPdf, outPrefix], {
+      timeout: 90000,
+    });
+    const rendered = fs
+      .readdirSync(outDir)
+      .filter((f) => /^page[-_]\d+\.png$/i.test(f))
+      .sort()
+      .map((f) => path.join(outDir, f));
+    if (rendered.length > 0) return rendered;
+  } catch {
+    // Fallback to Ghostscript below
+  }
+
+  // Engine 2: Ghostscript (gs) — available on Linux servers even without poppler-utils
+  try {
+    const outPattern = path.join(outDir, 'page-%03d.png');
+    await execFileAsync(
+      'gs',
+      [
+        '-dNOPAUSE',
+        '-dBATCH',
+        '-dSAFER',
+        '-sDEVICE=png16m',
+        `-r${dpi}`,
+        '-dFirstPage=1',
+        `-dLastPage=${maxPages}`,
+        `-sOutputFile=${outPattern}`,
+        resolvedPdf,
+      ],
+      {timeout: 120000}
+    );
+    return fs
+      .readdirSync(outDir)
+      .filter((f) => /^page[-_]\d+\.png$/i.test(f))
+      .sort()
+      .map((f) => path.join(outDir, f));
+  } catch {
+    return [];
+  }
+}
+
+export async function runScannedPdfOcrCli(pdfPath: string): Promise<{
+  text: string;
+  arabicText: string;
+  englishText: string;
+  mrzText: string;
+  pagesInfo: PdfPageOcrSummary[];
+  words: Array<{text: string; bbox: {x0: number; y0: number; x1: number; y1: number}; conf: number}>;
+} | null> {
   const tessStatus = await checkTesseractCli();
   if (!tessStatus.available) return null;
   const tmpDir = fs.mkdtempSync(path.join(WORKING_DIR, 'pdfocr_'));
   try {
-    const outPrefix = path.join(tmpDir, 'page');
-    // Render up to first 5 pages at 250 DPI using pdftoppm (poppler-utils)
-    await execFileAsync('pdftoppm', ['-png', '-r', '250', '-f', '1', '-l', '5', path.resolve(pdfPath), outPrefix], {
-      timeout: 90000,
-    });
-    const pageFiles = fs
-      .readdirSync(tmpDir)
-      .filter((f) => f.endsWith('.png'))
-      .sort()
-      .map((f) => path.join(tmpDir, f));
+    const pageFiles = await renderPdfPagesToImages(pdfPath, tmpDir, 10, 220);
     if (pageFiles.length === 0) return null;
 
-    const texts: string[] = [];
+    const arParts: string[] = [];
+    const enParts: string[] = [];
+    const mrzParts: string[] = [];
+    const pagesInfo: PdfPageOcrSummary[] = [];
     const words: Array<{text: string; bbox: {x0: number; y0: number; x1: number; y1: number}; conf: number}> = [];
-    for (const pf of pageFiles) {
-      const r = await runTesseractCli(pf);
-      if (r) {
-        if (r.text.trim()) texts.push(r.text.trim());
-        if (words.length < 1000) words.push(...r.words);
-      }
+
+    for (let i = 0; i < pageFiles.length; i++) {
+      const r = await runTesseractCli(pageFiles[i]);
+      if (!r) continue;
+      const pMrz = parseMrzFromText(r.mrzText || r.englishText);
+      const formType = detectDocumentFormType('', `${r.arabicText}\n${r.englishText}`, pMrz);
+      pagesInfo.push({
+        page: i + 1,
+        form_type: formType,
+        arabic_text: r.arabicText,
+        english_text: r.englishText,
+        mrz_found: Boolean(pMrz?.found),
+      });
+      if (r.arabicText) arParts.push(`--- صفحة ${i + 1} ---\n${r.arabicText}`);
+      if (r.englishText) enParts.push(`--- Page ${i + 1} ---\n${r.englishText}`);
+      if (r.mrzText) mrzParts.push(r.mrzText);
+      if (words.length < 1000) words.push(...r.words);
     }
-    const merged = texts.join('\n\n').trim();
-    return merged ? {text: merged, words} : null;
+
+    const arabicText = arParts.join('\n\n').trim();
+    const englishText = enParts.join('\n\n').trim();
+    const mrzText = mrzParts.join('\n').trim();
+    const merged = mergeDualLanguageText(arabicText, englishText, mrzText);
+    return merged ? {text: merged, arabicText, englishText, mrzText, pagesInfo, words} : null;
   } catch {
-    // pdftoppm not installed or failed -> caller falls back to needs_client_ocr cleanly
     return null;
   } finally {
     try {
@@ -380,11 +593,29 @@ export async function runScannedPdfOcrCli(pdfPath: string): Promise<{text: strin
   }
 }
 
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input;
+  let out = '';
+  let bytes = 0;
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > maxBytes) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out;
+}
+
 export function sanitizeOriginalFilename(name: string): string {
   const base = path.basename(name || 'document');
   // Preserve Arabic & Latin letters, numbers, dots, dashes, underscores
   const cleaned = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/\s+/g, ' ').trim();
-  return cleaned.slice(0, 140) || 'file.bin';
+  const extRaw = path.extname(cleaned).toLowerCase();
+  const safeExt = /^\.[a-z0-9]{1,12}$/.test(extRaw) ? extRaw : '';
+  const stemRaw = safeExt ? path.basename(cleaned, extRaw) : cleaned;
+  // Keep total filename strictly under 160 UTF-8 bytes (well below Linux 255-byte limit even with timestamp tag)
+  const stem = truncateUtf8Bytes(stemRaw, 120).replace(/[. ]+$/g, '').trim() || 'file';
+  return safeExt ? `${stem}${safeExt}` : stem;
 }
 
 export function resolveVaultFile(relativePath: string): string | null {
@@ -428,8 +659,9 @@ export function saveToRawVault(
 
   const safeName = sanitizeOriginalFilename(originalFilename);
   const ext = path.extname(safeName).toLowerCase();
-  const stem = path.basename(safeName, ext);
-  const timestampTag = `${yyyy}${mm}${dd}_${hh}${min}${ss}_${ms}`;
+  const stem = truncateUtf8Bytes(path.basename(safeName, ext), 110).replace(/[. ]+$/g, '').trim() || 'file';
+  const randTag = crypto.randomBytes(2).toString('hex');
+  const timestampTag = `${yyyy}${mm}${dd}_${hh}${min}${ss}_${ms}_${randTag}`;
   const storedFilename = `${stem}_${timestampTag}${ext}`;
 
   const relDir = path.join(yyyy, mm, dd);
@@ -485,13 +717,209 @@ export function saveToRawVault(
   };
 }
 
-function pickColumn(row: Record<string, unknown>, candidates: string[]): string {
-  const keys = Object.keys(row);
+const NON_PERSON_NAME_KEYS = [
+  'file_name',
+  'filename',
+  'entity_name',
+  'agency_name',
+  'trip_name',
+  'user_name',
+  'username',
+  'sender_name',
+  'sheet_name',
+  'document_name',
+  'اسم الملف',
+  'اسم الجهة',
+  'اسم الرحلة',
+  'اسم المستخدم',
+  'اسم المرسل',
+  'اسم المستلم',
+  'اسم السائق',
+  'اسم الوكالة',
+  'اسم الوكيل',
+  'اسم الشركة',
+  'اسم العميل',
+  'السائق',
+  'المرسل',
+  'المستلم',
+];
+
+export const TABULAR_HEADER_ALIASES: Record<string, string[]> = {
+  full_name_ar: [
+    'الاسم بالعربي',
+    'الاسم العربي',
+    'الاسم عربي',
+    'الإسم عربي',
+    'اسم العامل',
+    'الاسم الكامل',
+    'الأسماء',
+    'الاسماء',
+    'الاسم',
+    'الإسم',
+    'اسم الشخص',
+    'name_ar',
+    'arabic_name',
+    'full_name_ar',
+  ],
+  surname_ar: ['اللقب', 'اسم العائلة', 'الكنية', 'surname', 'last_name'],
+  full_name_en: [
+    'الاسم بالانجليزية',
+    'الاسم بالإنجليزية',
+    'الاسم بالإنجليزي',
+    'الاسم الانجليزي',
+    'الاسم انجليزي',
+    'الاسم إنجليزي',
+    'الإسم إنجليزي',
+    'الإسم انجليزي',
+    'english_name',
+    'name_en',
+    'full_name_en',
+    'passenger_name',
+    'passenger',
+    'full_name',
+    'name',
+  ],
+  passport_number: ['رقم جواز السفر', 'رقم الجواز', 'جواز السفر', 'الجواز', 'passport_number', 'passport_no', 'passport', 'doc_no', 'document_no'],
+  nationality: ['الجنسية', 'البلد', 'nationality', 'country'],
+  date_of_birth: ['تاريخ الميلاد', 'الميلاد', 'dob', 'date_of_birth', 'birth_date'],
+  gender: ['الجنس', 'النوع', 'gender', 'sex'],
+  passport_expiry: ['تاريخ انتهاء الجواز', 'تاريخ الانتهاء', 'انتهاء الجواز', 'expiry_date', 'passport_expiry', 'expiry'],
+  place_of_birth: ['محل الميلاد', 'مكان الميلاد', 'place_of_birth', 'birth_place'],
+  occupation: ['المهنة', 'الوظيفة', 'occupation', 'job', 'profession'],
+  phone: ['رقم الموبايل', 'موبايل', 'رقم التلفون', 'تلفون', 'رقم الهاتف', 'الهاتف', 'الجوال', 'رقم الجوال', 'هاتف المرسل', 'هاتف المستلم', 'هاتف السائق', 'phone', 'mobile', 'tel'],
+  entity_name: ['جهة العمل', 'اسم الوكالة', 'إسم الوكالة', 'الوكالة', 'الجهة', 'المصدر', 'مصدرها', 'المؤسسة', 'الإدارة', 'جهة الإصدار', 'جهة الاصدار', 'entity_name', 'entity', 'organization', 'agency', 'source', 'issuer'],
+  event_type: ['نوع الحدث', 'نوع التاشيرة', 'نوع التأشيرة', 'نوع المعاملة', 'الإجراء', 'الإجراء المتخذ', 'الحدث', 'الموضوع', 'القسم', 'طريقة الارسال', 'طريقة الإرسال', 'event_type', 'action', 'type', 'category'],
+  event_date: ['تاريخ الحدث', 'تاريخ الوارد', 'تاريخ الخروج', 'تاريخ المحضر', 'تاريخ الرحلة', 'تاريخ إصدار الجواز', 'تاريخ اصدار الجواز', 'تاريخ الإصدار', 'تاريخ الاصدار', 'تاريخ اصداره', 'التاريخ', 'event_date', 'date', 'trip_date', 'issue_date'],
+  reference_number: ['رقم المحضر', 'رقم المرجع', 'المرجع', 'المحضر', 'رقم المذكرة', 'reference_number', 'reference', 'ref', 'memo_no', 'case_no'],
+  trip_name: ['اسم الرحلة', 'رقم الرحلة', 'الرحلة', 'النقطة', 'مكان الضبط', 'مكان الحدث', 'مركز التسليم', 'مركز الإستلام', 'مركز الاستلام', 'trip_name', 'trip', 'flight', 'flight_no'],
+  status: ['حالة التاشيرة', 'حالة التأشيرة', 'الحالة', 'الرد', 'النتيجة', 'status', 'result'],
+  description: ['الوصف', 'التفاصيل', 'الملاحظات', 'ملاحظات', 'سبب الإرتجاع', 'سبب الارتجاع', 'سبب الضبط', 'الوثائق المرفقة', 'notes', 'description', 'remarks'],
+};
+
+const SERIAL_HEADER_KEYS = new Set(['م', 'م.', '#', 'no', 'no.', 'sn', 's/n', 'مسلسل', 'الرقم']);
+
+const EXTRA_DESC_LABELS = [
+  'سبب الإرتجاع',
+  'سبب الارتجاع',
+  'سبب الضبط',
+  'الوثائق المرفقة',
+  'طريقة الارسال',
+  'طريقة الإرسال',
+  'السائق',
+  'هاتف السائق',
+  'المرسل',
+  'اسم المرسل',
+  'هاتف المرسل',
+  'المستلم',
+  'هاتف المستلم',
+  'رقم الجواز القديم',
+  'تاريخ اصداره',
+  'مكان اصداره',
+  'جهة الإصدار',
+  'جهة الاصدار',
+  'مكان الإصدار',
+  'مكان الاصدار',
+  'مركز الإستلام',
+  'مركز الاستلام',
+  'مركز التسليم',
+  'مصدرها',
+  'الرد',
+  'ملاحظة',
+  'ملاحظات',
+  'الملاحظات',
+  'الوسيلة',
+  'رقم اللوحة',
+  'رقم السائق',
+  'رقم المرسل',
+  'خط السير',
+  'المشروع',
+  'مكان العمل',
+  'نوع الكشف',
+  'رقم الكشف',
+  'الفترة المطلوبة',
+  'تاريخ الرسالة',
+  'نوع الطائرة',
+  'رقم الطائرة',
+  'خط السير الجوي',
+  'دخول / خروج',
+  'نوع الخطاب / التصريح',
+  'موضوع الخطاب / مسار التصريح',
+];
+
+const NORMALIZED_KNOWN_HEADERS = Object.values(TABULAR_HEADER_ALIASES)
+  .flat()
+  .map((c) => normalizeArabic(c).toLowerCase());
+
+export function isKnownTabularHeader(header: string): boolean {
+  const baseHeader = String(header || '').replace(/\s+/g, ' ').trim().replace(/_\d+$/, '').trim();
+  const nk = normalizeArabic(baseHeader).toLowerCase().trim();
+  if (!nk || nk.startsWith('__empty') || SERIAL_HEADER_KEYS.has(nk)) return true;
+  if (NON_PERSON_NAME_KEYS.some((bad) => nk === normalizeArabic(bad).toLowerCase())) return true;
+  if (EXTRA_DESC_LABELS.some((l) => nk === normalizeArabic(l).toLowerCase())) return true;
+  return NORMALIZED_KNOWN_HEADERS.some((cand) => nk === cand || nk.includes(cand));
+}
+
+function scoreHeaderRow(row: unknown[]): number {
+  let score = 0;
+  let exactOrLabelMatches = 0;
+  const nonEmpty = row.map((c) => String(c ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+  if (nonEmpty.length === 0) return 0;
+  // Reject rows where most cells are pure digits/sentences (typical data rows)
+  const numericCells = nonEmpty.filter((c) => /^\d+$/.test(c)).length;
+  if (numericCells > nonEmpty.length / 2) return 0;
+  for (const cell of nonEmpty) {
+    if (cell.length > 32 || /^\d+$/.test(cell)) continue;
+    if (cell.split(/\s+/).length > 4) continue;
+    const nk = normalizeArabic(cell).toLowerCase();
+    if (SERIAL_HEADER_KEYS.has(nk)) {
+      score += 0.5;
+      continue;
+    }
+    if (EXTRA_DESC_LABELS.some((l) => nk === normalizeArabic(l).toLowerCase())) {
+      score += 1.5;
+      exactOrLabelMatches++;
+      continue;
+    }
+    if (NORMALIZED_KNOWN_HEADERS.some((cand) => nk === cand)) {
+      score += 2.5;
+      exactOrLabelMatches++;
+    } else if (NORMALIZED_KNOWN_HEADERS.some((cand) => cand.length >= 4 && nk.includes(cand))) {
+      score += 1.5;
+      exactOrLabelMatches++;
+    }
+  }
+  if (exactOrLabelMatches === 0) return 0;
+  // Single weak substring match in a headerless multi-column row (e.g. nationality/serial/note) is likely a data row
+  if (exactOrLabelMatches === 1 && nonEmpty.length >= 3 && score < 2.5) return 0;
+  return score;
+}
+
+function pickColumn(row: Record<string, unknown>, candidates: string[], excludeKeys: string[] = []): string {
+  const keys = Object.keys(row).filter((k) => !k.startsWith('__'));
+  const normExcludes = excludeKeys.map((ex) => normalizeArabic(ex).toLowerCase());
+  const isExcluded = (nk: string) => normExcludes.some((ex) => nk === ex || nk.includes(ex));
+
+  // Pass 1: exact matches first (prevents 'name' beating 'full_name_ar' or matching 'file_name')
   for (const cand of candidates) {
     const nc = normalizeArabic(cand).toLowerCase();
     for (const k of keys) {
       const nk = normalizeArabic(k).toLowerCase();
-      if (nk === nc || nk.includes(nc)) {
+      if (isExcluded(nk)) continue;
+      if (nk === nc) {
+        const v = row[k];
+        if (v !== undefined && v !== null && String(v).trim() !== '') {
+          return String(v).trim();
+        }
+      }
+    }
+  }
+  // Pass 2: substring matches
+  for (const cand of candidates) {
+    const nc = normalizeArabic(cand).toLowerCase();
+    for (const k of keys) {
+      const nk = normalizeArabic(k).toLowerCase();
+      if (isExcluded(nk)) continue;
+      if (nk.includes(nc)) {
         const v = row[k];
         if (v !== undefined && v !== null && String(v).trim() !== '') {
           return String(v).trim();
@@ -502,24 +930,216 @@ function pickColumn(row: Record<string, unknown>, candidates: string[]): string 
   return '';
 }
 
-function parseTabularRecords(records: Array<Record<string, unknown>>): Array<Partial<ReviewRow['data']>> {
+function buildExtraDescription(row: Record<string, unknown>, baseDesc: string): string {
+  const parts: string[] = [];
+  if (baseDesc) parts.push(baseDesc);
+  const sheetName = String(row.__sheet_name || '').trim();
+  const seenVals = new Set<string>(baseDesc ? [baseDesc] : []);
+  for (const key of Object.keys(row)) {
+    if (key.startsWith('__')) continue;
+    const val = String(row[key] ?? '').trim();
+    if (!val || val === '-' || seenVals.has(val)) continue;
+    const baseKey = key.replace(/_\d+$/, '').trim();
+    const nk = normalizeArabic(baseKey).toLowerCase();
+    if (
+      key.endsWith('_1') && (nk.includes('تاريخ') || nk.includes('مكان'))
+    ) {
+      parts.push(`جواز قديم - ${baseKey}: ${val}`);
+      seenVals.add(val);
+      continue;
+    }
+    const matched = EXTRA_DESC_LABELS.some((lbl) => nk === normalizeArabic(lbl).toLowerCase());
+    if (matched) {
+      parts.push(`${baseKey}: ${val}`);
+      seenVals.add(val);
+    }
+  }
+  if (sheetName && !['sheet1', 'ورقة1', 'sheet 1', 'ورقة 1'].includes(sheetName.toLowerCase())) {
+    parts.push(`ورقة: ${sheetName}`);
+  }
+  return parts.join(' | ').slice(0, 600);
+}
+
+export function extractWorkbookRecords(wb: XLSX.WorkBook, isCsv = false): {records: Array<Record<string, unknown>>; rawText: string; freeformLines: string[]} {
+  const records: Array<Record<string, unknown>> = [];
+  const rawLines: string[] = [];
+  const freeformLines: string[] = [];
+
+  for (const sheetName of wb.SheetNames) {
+    const ws = wb.Sheets[sheetName];
+    if (!ws) continue;
+    const aoa = XLSX.utils.sheet_to_json<unknown[]>(ws, {header: 1, defval: '', raw: isCsv});
+    if (!aoa || aoa.length === 0) continue;
+
+    // Detect real header row within the first 12 rows
+    let headerIdx = -1;
+    let bestScore = 0;
+    for (let i = 0; i < Math.min(12, aoa.length); i++) {
+      const r = Array.isArray(aoa[i]) ? aoa[i] : [];
+      const sc = scoreHeaderRow(r);
+      if (sc > bestScore) {
+        bestScore = sc;
+        headerIdx = i;
+      }
+    }
+
+    // Require at least score >= 2 (e.g. 1 clear header or 2+ weak headers) AND avoid treating data rows as headers
+    const rawHeaderRow = headerIdx >= 0 && bestScore >= 2 ? (aoa[headerIdx] || []) : [];
+    const normalizedHeaders = rawHeaderRow.map((h) => String(h ?? '').trim());
+    const distinctNonEmpty = new Set(normalizedHeaders.filter(Boolean));
+    const isDuplicateNameOnly =
+      distinctNonEmpty.size === 1 &&
+      normalizedHeaders.filter(Boolean).length >= 2 &&
+      normalizeArabic(Array.from(distinctNonEmpty)[0]) === normalizeArabic('الاسم');
+
+    if (headerIdx >= 0 && bestScore >= 2 && !isDuplicateNameOnly) {
+      // Deduplicate repeated header names (e.g., 'تاريخ اصداره' -> 'تاريخ اصداره_1')
+      const seenHeaders: Record<string, number> = {};
+      const headers = normalizedHeaders.map((h, colIdx) => {
+        if (!h) return `__EMPTY_${colIdx}`;
+        const count = seenHeaders[h] || 0;
+        seenHeaders[h] = count + 1;
+        return count === 0 ? h : `${h}_${count}`;
+      });
+
+      const firstHeaderNorm = normalizeArabic(headers[0] || '').toLowerCase();
+      const firstIsSerial = SERIAL_HEADER_KEYS.has(firstHeaderNorm);
+
+      for (let rIdx = headerIdx + 1; rIdx < aoa.length; rIdx++) {
+        const rawRow = Array.isArray(aoa[rIdx]) ? [...aoa[rIdx]] : [];
+        if (!rawRow.some((c) => String(c ?? '').trim() !== '')) continue;
+
+        // Detect rows missing leading serial 'م' column and shift right by 1 to re-align columns
+        if (firstIsSerial && headers.length >= 4) {
+          const c0 = String(rawRow[0] ?? '').trim();
+          const lastCell = String(rawRow[headers.length - 1] ?? '').trim();
+          const c0LooksLikeName = c0.length >= 4 && !/^\d+$/.test(c0) && /[\u0600-\u06FFa-zA-Z]/.test(c0);
+          if (c0LooksLikeName && lastCell === '') {
+            rawRow.unshift('');
+          }
+        }
+
+        const obj: Record<string, unknown> = {__sheet_name: sheetName};
+        for (let cIdx = 0; cIdx < headers.length; cIdx++) {
+          const key = headers[cIdx];
+          if (key.startsWith('__EMPTY') && String(rawRow[cIdx] ?? '').trim() === '') continue;
+          obj[key] = rawRow[cIdx] ?? '';
+        }
+        records.push(obj);
+        rawLines.push(
+          Object.entries(obj)
+            .filter(([k, v]) => !k.startsWith('__') && String(v ?? '').trim() !== '')
+            .map(([k, v]) => `${k}: ${v}`)
+            .join(' | ')
+        );
+      }
+    } else if (isDuplicateNameOnly) {
+      // Handle ["الاسم", "الاسم"] lookup/reply sheets (e.g. نموذج بحث)
+      const startRow = headerIdx + 1;
+      for (let rIdx = startRow; rIdx < aoa.length; rIdx++) {
+        const rawRow = Array.isArray(aoa[rIdx]) ? aoa[rIdx] : [];
+        const name = String(rawRow[0] ?? '').trim();
+        const reply = String(rawRow[1] ?? '').trim();
+        if (!name && !reply) continue;
+        records.push({
+          __sheet_name: sheetName,
+          الاسم: name,
+          الرد: reply.length <= 30 ? reply : '',
+          الوصف: reply.length > 30 ? reply.replace(/\s+/g, ' ').trim() : '',
+        });
+        rawLines.push(`${name} | ${reply}`);
+      }
+    } else {
+      // Headerless / freeform Excel sheet (e.g. مباينة.xlsx, الجوازات والمضبوطين.xlsx)
+      for (let rIdx = 0; rIdx < aoa.length; rIdx++) {
+        const rawRow = Array.isArray(aoa[rIdx]) ? aoa[rIdx] : [];
+        const cells = rawRow.map((c) => String(c ?? '').trim()).filter(Boolean);
+        if (cells.length === 0) continue;
+        rawLines.push(cells.join(' | '));
+        const c0 = cells[0];
+        const c0WordCount = c0.split(/\s+/).length;
+        const c0LooksLikePerson =
+          cells.length >= 2 &&
+          c0WordCount >= 3 &&
+          c0WordCount <= 6 &&
+          /^[\u0600-\u06FF\s]+$/.test(c0) &&
+          !c0.includes('ضبط') &&
+          !c0.includes('تسليم');
+        if (c0LooksLikePerson) {
+          const reply = cells.slice(1).join(' | ').replace(/\s+/g, ' ').trim();
+          records.push({
+            __sheet_name: sheetName,
+            الاسم: c0,
+            الرد: reply.length <= 25 ? reply : '',
+            الوصف: reply.length > 25 ? reply : '',
+          });
+        } else {
+          freeformLines.push(cells.join(' '));
+        }
+      }
+    }
+  }
+
+  return {records, rawText: rawLines.join('\n'), freeformLines};
+}
+
+export function parseTabularRecords(records: Array<Record<string, unknown>>): Array<Partial<ReviewRow['data']>> {
   return records
-    .map((r) => ({
-      full_name_ar: pickColumn(r, ['الاسم العربي', 'الاسم الكامل', 'الاسم', 'اسم الشخص', 'name_ar', 'arabic_name', 'full_name_ar']),
-      full_name_en: pickColumn(r, ['الاسم الانجليزي', 'الاسم بالانجليزية', 'english_name', 'name_en', 'full_name_en', 'name', 'passenger']),
-      passport_number: pickColumn(r, ['رقم الجواز', 'الجواز', 'جواز السفر', 'passport', 'passport_number', 'passport_no', 'doc_no']),
-      nationality: pickColumn(r, ['الجنسية', 'البلد', 'nationality', 'country']),
-      date_of_birth: pickColumn(r, ['تاريخ الميلاد', 'الميلاد', 'dob', 'date_of_birth', 'birth_date']),
-      gender: pickColumn(r, ['الجنس', 'النوع', 'gender', 'sex']),
-      passport_expiry: pickColumn(r, ['تاريخ الانتهاء', 'انتهاء الجواز', 'expiry', 'expiry_date']),
-      entity_name: pickColumn(r, ['الجهة', 'المصدر', 'المؤسسة', 'الإدارة', 'entity', 'organization', 'agency', 'source']),
-      event_type: pickColumn(r, ['نوع الحدث', 'الإجراء', 'الحدث', 'الموضوع', 'event_type', 'action', 'type']),
-      event_date: pickColumn(r, ['تاريخ الحدث', 'التاريخ', 'تاريخ الرحلة', 'event_date', 'date', 'trip_date']),
-      reference_number: pickColumn(r, ['رقم المرجع', 'رقم المحضر', 'المرجع', 'المحضر', 'رقم المذكرة', 'reference', 'ref', 'memo_no', 'case_no']),
-      trip_name: pickColumn(r, ['الرحلة', 'اسم الرحلة', 'رقم الرحلة', 'trip', 'flight']),
-      status: pickColumn(r, ['الحالة', 'status']),
-      description: pickColumn(r, ['الوصف', 'التفاصيل', 'الملاحظات', 'ملاحظات', 'notes', 'description']),
-    }))
+    .map((r) => {
+      let fullNameAr = pickColumn(r, TABULAR_HEADER_ALIASES.full_name_ar, [
+        ...NON_PERSON_NAME_KEYS,
+        'english',
+        'انجليزي',
+        'بالانجليزي',
+        'إنجليزي',
+        'بالإنجليزية',
+      ]);
+      const surnameAr = pickColumn(r, TABULAR_HEADER_ALIASES.surname_ar);
+      if (surnameAr && fullNameAr && !fullNameAr.includes(surnameAr)) {
+        fullNameAr = `${fullNameAr} ${surnameAr}`.trim();
+      } else if (surnameAr && !fullNameAr) {
+        fullNameAr = surnameAr;
+      }
+
+      const rawEventType = pickColumn(r, TABULAR_HEADER_ALIASES.event_type);
+      const hasSeizureCtx = Boolean(
+        pickColumn(r, ['سبب الضبط', 'مكان الضبط', 'النقطة', 'رقم المحضر'])
+      );
+      const hasVisaCtx = Boolean(
+        pickColumn(r, ['نوع التاشيرة', 'نوع التأشيرة', 'حالة التاشيرة', 'حالة التأشيرة', 'سبب الإرتجاع', 'سبب الارتجاع'])
+      );
+      let eventType = rawEventType;
+      if (hasVisaCtx && rawEventType && !normalizeArabic(rawEventType).includes('تاشير') && !normalizeArabic(rawEventType).includes('زواج')) {
+        eventType = `تأشيرة (${rawEventType})`;
+      } else if (!eventType && hasSeizureCtx) {
+        eventType = 'ضبط / حجز جواز';
+      } else if (!eventType && hasVisaCtx) {
+        eventType = 'التأشيرات';
+      }
+
+      const baseDesc = pickColumn(r, TABULAR_HEADER_ALIASES.description);
+      const description = buildExtraDescription(r, baseDesc);
+
+      return {
+        full_name_ar: fullNameAr,
+        full_name_en: pickColumn(r, TABULAR_HEADER_ALIASES.full_name_en, [...NON_PERSON_NAME_KEYS, 'arabic', 'عربي', 'بالعربي']),
+        passport_number: pickColumn(r, TABULAR_HEADER_ALIASES.passport_number, ['القديم', 'سابق', 'old', 'انتهاء', 'expiry', 'إصدار', 'اصدار', 'issue']),
+        nationality: pickColumn(r, TABULAR_HEADER_ALIASES.nationality),
+        date_of_birth: pickColumn(r, TABULAR_HEADER_ALIASES.date_of_birth, ['محل', 'مكان', 'place', 'city', 'country']),
+        gender: pickColumn(r, TABULAR_HEADER_ALIASES.gender, ['جنسية', 'الجنسية', 'nationality', 'نوع الحدث', 'نوع التاشيرة', 'نوع التأشيرة', 'نوع المعاملة', 'event_type']),
+        passport_expiry: pickColumn(r, TABULAR_HEADER_ALIASES.passport_expiry),
+        place_of_birth: pickColumn(r, TABULAR_HEADER_ALIASES.place_of_birth),
+        occupation: pickColumn(r, TABULAR_HEADER_ALIASES.occupation),
+        phone: pickColumn(r, TABULAR_HEADER_ALIASES.phone),
+        entity_name: pickColumn(r, TABULAR_HEADER_ALIASES.entity_name),
+        event_type: eventType,
+        event_date: pickColumn(r, TABULAR_HEADER_ALIASES.event_date, ['الميلاد', 'انتهاء', 'dob', 'birth', 'expiry']),
+        reference_number: pickColumn(r, TABULAR_HEADER_ALIASES.reference_number),
+        trip_name: pickColumn(r, TABULAR_HEADER_ALIASES.trip_name),
+        status: pickColumn(r, TABULAR_HEADER_ALIASES.status),
+        description,
+      };
+    })
     .filter((d) => d.full_name_ar || d.full_name_en || d.passport_number || d.reference_number);
 }
 
@@ -552,13 +1172,13 @@ function parseFreeTextIntoCandidates(text: string): Array<Partial<ReviewRow['dat
   const sharedDate = highlights.dates[0] || '';
 
   for (const line of lines) {
-    const arMatch = line.match(/^(?:الاسم|المدعو|اسم الشخص|المواطن)\s*[:\-]\s*(.+)/);
-    const enMatch = line.match(/^(?:Name|Full Name|English Name)\s*[:\-]\s*(.+)/i);
+    const arMatch = line.match(/^(?:\d+[\-\.\)\s]+)?(?:الاسم|المدعو|اسم الشخص|المواطن|الأخ|الاخ|صاحب الجواز|مقدم الطلب|المقيم|الزوج|الزوجة)\s*[:\-]\s*(.+)/);
+    const enMatch = line.match(/^(?:\d+[\-\.\)\s]+)?(?:Name|Full Name|English Name|Applicant|Holder)\s*[:\-]\s*(.+)/i);
     const passMatch = line.match(/(?:رقم\s*الجواز|الجواز|Passport(?:\s*No)?)\s*[:\-#]?\s*([A-Z0-9\-]{5,15})/i);
     const natMatch = line.match(/(?:الجنسية|Nationality)\s*[:\-]\s*([^\n,;،]+)/i);
     const dobMatch = line.match(/(?:تاريخ\s*الميلاد|DOB|Birth)\s*[:\-]\s*([0-9٠-٩\/\-.]{6,15})/i);
-    const refMatch = line.match(/(?:رقم\s*المحضر|المحضر|مذكرة|مرجع|REF|MEMO)\s*[:\-#]?\s*([A-Z0-9\-\/]{2,24})/i);
-    const entityMatch = line.match(/(?:الجهة|المصدر|الإدارة|Entity)\s*[:\-]\s*([^\n,;،]+)/i);
+    const refMatch = line.match(/(?:رقم\s*المحضر|المحضر|رقم\s*المذكرة|مذكرة|مرجع|REF|MEMO)\s*[:\-#]?\s*([A-Z0-9\-\/]{2,24})/i);
+    const entityMatch = line.match(/(?:الجهة|المصدر|الإدارة|إلى|Entity)\s*[:\-]\s*([^\n,;،]+)/i);
     const dateMatch = line.match(/(?:التاريخ|تاريخ الحدث|Date)\s*[:\-]\s*([0-9٠-٩\/\-.]{6,15})/i);
 
     if (arMatch) {
@@ -663,8 +1283,10 @@ export function buildReviewDraft(
       errors.push('صف بدون اسم أو رقم جواز');
     }
 
-    // Corrections (Arabic & dictionary & passport OCR)
-    if (nameArOrig) {
+    // Corrections: keep typed Arabic names untouched on clean digital tabular files (Excel/CSV);
+    // apply OCR/dictionary suggestions only for scanned/OCR/free-text sources.
+    const isDigitalTabular = sourceKind === 'excel' || sourceKind === 'csv';
+    if (nameArOrig && !isDigitalTabular) {
       corrections.push(...suggestArabicOcrAndDictionaryCorrections(nameArOrig, 'full_name_ar', dict));
     }
     if (passportOrig) {
@@ -672,14 +1294,35 @@ export function buildReviewDraft(
       if (pCorr) corrections.push(pCorr);
     }
 
-    // Date validation & normalization
+    const isPlaceholderDate = (raw: string) => {
+      const t = raw.trim();
+      if (!t) return true;
+      if (/^[\-–—_.\/\\]+$/.test(t)) return true;
+      if (/^(n\/a|na|none|null|ن\/م|لا\s*يوجد|غير\s*محدد|أخرى\s*:?|اخرى\s*:?)$/i.test(t)) return true;
+      // Short Arabic/English label ending with ':' (e.g. "أخرى:")
+      if (t.length <= 16 && t.endsWith(':') && !/\d/.test(t)) return true;
+      return false;
+    };
+
+    // Date validation & silent normalization for unambiguous Excel serials & standard/English date formats
+    const isDeterministicDateInput = (raw: string) => {
+      const t = raw.trim();
+      return (
+        /^\d{5}$/.test(t) ||
+        /^\d{4}[\/.\-]\d{1,2}[\/.\-]\d{1,2}$/.test(t) ||
+        /^\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4}$/.test(t) ||
+        /^\d{1,2}[\-\s\/][A-Za-z]{3,9}[\-\s\/]\d{2,4}$/.test(t) ||
+        /^(?:[A-Za-z]+,?\s+)?[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}$/.test(t)
+      );
+    };
+
     let dobIso = '';
-    if (c.date_of_birth) {
+    if (c.date_of_birth && !isPlaceholderDate(c.date_of_birth)) {
       const dRes = parseAndValidateDate(c.date_of_birth, {allowFuture: false, label: 'تاريخ الميلاد'});
       if (dRes.valid) {
         dobIso = dRes.iso;
         dateWarnings.push(...dRes.warnings);
-        if (dRes.iso !== c.date_of_birth.trim()) {
+        if (dRes.iso !== c.date_of_birth.trim() && (dRes.warnings.length > 0 || !isDeterministicDateInput(c.date_of_birth))) {
           corrections.push({
             id: `dob_${idx}`,
             field: 'date_of_birth',
@@ -696,7 +1339,7 @@ export function buildReviewDraft(
     }
 
     let expiryIso = '';
-    if (c.passport_expiry) {
+    if (c.passport_expiry && !isPlaceholderDate(c.passport_expiry)) {
       const eRes = parseAndValidateDate(c.passport_expiry, {allowFuture: true, birthDateIso: dobIso || undefined, label: 'تاريخ الانتهاء'});
       if (eRes.valid) {
         expiryIso = eRes.iso;
@@ -707,12 +1350,12 @@ export function buildReviewDraft(
     }
 
     let eventDateIso = new Date().toISOString().slice(0, 10);
-    if (c.event_date) {
+    if (c.event_date && !isPlaceholderDate(c.event_date)) {
       const evRes = parseAndValidateDate(c.event_date, {allowFuture: false, birthDateIso: dobIso || undefined, label: 'تاريخ الحدث'});
       if (evRes.valid) {
         eventDateIso = evRes.iso;
         dateWarnings.push(...evRes.warnings);
-        if (evRes.iso !== c.event_date.trim()) {
+        if (evRes.iso !== c.event_date.trim() && (evRes.warnings.length > 0 || !isDeterministicDateInput(c.event_date))) {
           corrections.push({
             id: `evd_${idx}`,
             field: 'event_date',
@@ -891,6 +1534,9 @@ export function buildReviewDraft(
         date_of_birth: dobIso || (c.date_of_birth || '').trim(),
         gender: (c.gender || '').trim(),
         passport_expiry: expiryIso || (c.passport_expiry || '').trim(),
+        place_of_birth: (c.place_of_birth || '').trim(),
+        occupation: (c.occupation || '').trim(),
+        phone: (c.phone || '').trim(),
         entity_name: entityNameOrig,
         event_type: (c.event_type || (rawItemId ? 'وارد مستند' : 'حدث مسجل')).trim(),
         event_date: eventDateIso,
@@ -935,10 +1581,12 @@ export function buildReviewDraft(
     sourceFilename = fRow?.original_filename || '';
   }
   const suggestedCategory = suggestDocumentCategory(fullText, rows, mrz, sourceFilename);
+  const formType = detectDocumentFormType(sourceFilename, fullText, mrz);
 
   return {
     source_kind: sourceKind,
     ocr_engine: ocrEngine,
+    form_type: formType,
     needs_client_ocr: needsClientOcr,
     suggested_category: suggestedCategory,
     summary,
@@ -949,7 +1597,389 @@ export function buildReviewDraft(
   };
 }
 
-export async function processRawItem(rawItemId: string): Promise<{draft: ReviewDraft; extractedText: string}> {
+export function computeDraftSummary(rows: ReviewRow[]): ReviewDraft['summary'] {
+  return {
+    new_persons: rows.filter((r) => r.action === 'create_person_and_event' && r.color !== 'error').length,
+    events: rows.filter((r) => r.color !== 'error').length,
+    existing_links: rows.filter((r) => r.color === 'existing').length,
+    suggested_links: rows.filter((r) => r.action === 'link_candidate' || r.corrections.length > 0).length,
+    corrections: rows.reduce((acc, r) => acc + r.corrections.length, 0),
+    errors: rows.filter((r) => r.color === 'error').length,
+    total_rows: rows.length,
+  };
+}
+
+export function isRowCleanForAutoCommit(row: ReviewRow, draft: ReviewDraft): boolean {
+  if (draft.needs_client_ocr) return false;
+  if (draft.mrz && draft.mrz.found && !draft.mrz.all_checks_valid) return false;
+  if (!row.included) return false;
+  if (row.color !== 'new' && row.color !== 'existing') return false;
+  if (row.action !== 'create_person_and_event' && row.action !== 'add_event_to_existing') return false;
+  if ((row.errors || []).length > 0) return false;
+  if ((row.date_warnings || []).length > 0) return false;
+  if ((row.corrections || []).length > 0) return false;
+  if (row.passport_mismatch_alert) return false;
+
+  const d = row.data;
+  const hasName = Boolean((d.full_name_ar || '').trim() || (d.full_name_en || '').trim());
+  const hasIdentifier = Boolean(
+    (d.passport_number || '').trim() ||
+      (d.reference_number || '').trim() ||
+      ((d.event_date || '').trim() && /^\d{4}-\d{2}-\d{2}$/.test(d.event_date.trim()))
+  );
+  return hasName && hasIdentifier;
+}
+
+export interface CommitReviewResult {
+  created_persons: number;
+  created_events: number;
+  created_entities: number;
+  linked_existing: number;
+  status: 'processed' | 'needs_review';
+}
+
+export function commitReviewRows(
+  rawItemId: string,
+  rows: ReviewRow[],
+  targetCategory: string,
+  actorUserId: string | null,
+  actorUsername: string,
+  deviceName: string,
+  options?: {
+    remainingRows?: ReviewRow[];
+    draft?: ReviewDraft;
+    isAutoCommit?: boolean;
+  }
+): CommitReviewResult {
+  const db = getDb();
+  const rawItem = db.prepare('SELECT * FROM raw_items WHERE id = ?').get(rawItemId) as Record<string, unknown> | undefined;
+  if (!rawItem) throw new Error('الملف الخام غير موجود');
+
+  const includedRows = rows.filter((r) => r && r.included && r.action !== 'skip');
+  if (includedRows.length === 0) {
+    throw new Error('لا توجد صفوف محددة للاعتماد');
+  }
+
+  const ts = nowIso();
+  const dev = deviceName || DEVICE_NAME;
+  const rawId = String(rawItem.id);
+  const remainingRows = options?.remainingRows || [];
+  const isPartial = remainingRows.length > 0;
+  const isAuto = Boolean(options?.isAutoCommit);
+
+  let createdPersons = 0;
+  let createdEvents = 0;
+  let createdEntities = 0;
+  let linkedExisting = 0;
+  const linkedPersonIdsForMemo: string[] = [];
+  let memoRef = '';
+  let memoEntityId: string | null = null;
+  let memoEntityName = '';
+  let memoDate = '';
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const row of includedRows) {
+      const d = row.data;
+      if (!d) continue;
+
+      // Resolve or create entity
+      let entityId: string | null = row.matched_entity_id || null;
+      const entityName = (d.entity_name || String(rawItem.sender_entity_name || '')).trim();
+      if (!entityId && entityName) {
+        const normEnt = normalizeArabic(entityName);
+        const foundEnt = db.prepare('SELECT id, raw_source_ids_json FROM entities WHERE normalized_name = ? LIMIT 1').get(normEnt) as
+          | {id: string; raw_source_ids_json: string}
+          | undefined;
+        if (foundEnt) {
+          entityId = foundEnt.id;
+          db.prepare('UPDATE entities SET raw_source_ids_json = ?, updated_at = ? WHERE id = ?').run(
+            appendUniqueId(foundEnt.raw_source_ids_json, rawId),
+            ts,
+            entityId
+          );
+        } else {
+          entityId = newId();
+          db.prepare(`
+            INSERT INTO entities (id, name, normalized_name, aliases_json, entity_type, contact_info, notes, raw_source_ids_json, created_at, updated_at, device_name, version)
+            VALUES (?, ?, ?, '[]', 'جهة واردة', '', '', ?, ?, ?, ?, 1)
+          `).run(entityId, entityName, normEnt, JSON.stringify([rawId]), ts, ts, dev);
+          createdEntities++;
+        }
+      }
+
+      // Resolve or create person
+      let personId: string | null = null;
+      if ((row.action === 'add_event_to_existing' || row.action === 'link_candidate') && row.matched_person_id) {
+        const exP = db.prepare('SELECT id, raw_source_ids_json FROM persons WHERE id = ?').get(row.matched_person_id) as
+          | {id: string; raw_source_ids_json: string}
+          | undefined;
+        if (exP) {
+          personId = exP.id;
+          db.prepare('UPDATE persons SET raw_source_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(
+            appendUniqueId(exP.raw_source_ids_json, rawId),
+            ts,
+            personId
+          );
+          linkedExisting++;
+        }
+      }
+
+      if (!personId) {
+        const normPass = normalizePassport(d.passport_number || '');
+        if (normPass) {
+          const exByPass = db.prepare('SELECT id, raw_source_ids_json FROM persons WHERE normalized_passport = ? LIMIT 1').get(normPass) as
+            | {id: string; raw_source_ids_json: string}
+            | undefined;
+          if (exByPass) {
+            personId = exByPass.id;
+            db.prepare('UPDATE persons SET raw_source_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?').run(
+              appendUniqueId(exByPass.raw_source_ids_json, rawId),
+              ts,
+              personId
+            );
+            linkedExisting++;
+          }
+        }
+      }
+
+      if (!personId) {
+        personId = newId();
+        db.prepare(`
+          INSERT INTO persons (
+            id, full_name_ar, full_name_ar_original, normalized_name_ar, full_name_en, normalized_name_en,
+            passport_number, passport_number_original, normalized_passport, nationality, date_of_birth,
+            gender, passport_expiry, place_of_birth, occupation, phone, notes, raw_source_ids_json, created_at, updated_at, device_name, version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 1)
+        `).run(
+          personId,
+          d.full_name_ar || '',
+          d.full_name_ar_original || d.full_name_ar || '',
+          normalizeArabic(d.full_name_ar || ''),
+          d.full_name_en || '',
+          normalizeEnglish(d.full_name_en || ''),
+          d.passport_number || '',
+          d.passport_number_original || d.passport_number || '',
+          normalizePassport(d.passport_number || ''),
+          d.nationality || '',
+          d.date_of_birth || '',
+          d.gender || '',
+          d.passport_expiry || '',
+          d.place_of_birth || '',
+          d.occupation || '',
+          d.phone || '',
+          JSON.stringify([rawId]),
+          ts,
+          ts,
+          dev
+        );
+        createdPersons++;
+      }
+
+      // Create linked event
+      const evId = newId();
+      const evDate = d.event_date && /^\d{4}-\d{2}-\d{2}$/.test(d.event_date) ? d.event_date : ts.slice(0, 10);
+      db.prepare(`
+        INSERT INTO events (
+          id, person_id, entity_id, event_type, event_date, reference_number, normalized_reference,
+          trip_name, status, description, raw_source_ids_json, created_at, updated_at, device_name, version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      `).run(
+        evId,
+        personId,
+        entityId,
+        targetCategory && (!d.event_type || d.event_type === 'وارد مستند' || d.event_type === 'حدث مسجل')
+          ? targetCategory
+          : d.event_type || targetCategory || 'وارد مستند',
+        evDate,
+        d.reference_number || '',
+        normalizeReference(d.reference_number || ''),
+        d.trip_name || '',
+        d.status || 'قيد المتابعة',
+        d.description || '',
+        JSON.stringify([rawId]),
+        ts,
+        ts,
+        dev
+      );
+      createdEvents++;
+
+      // Link attachment to event & raw file
+      db.prepare(`
+        INSERT INTO attachments (id, title, person_id, event_id, raw_item_id, file_type, notes, created_at, updated_at, device_name, version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      `).run(
+        newId(),
+        `أصل الوارد: ${rawItem.original_filename}`,
+        personId,
+        evId,
+        rawId,
+        String(rawItem.file_extension || 'ملف'),
+        isAuto ? 'مربوط تلقائياً (بيانات سليمة بدون ملاحظات)' : 'مربوط تلقائياً من شاشة المراجعة',
+        ts,
+        ts,
+        dev
+      );
+      // Track person for automatic memo/letter linking
+      if (personId && !linkedPersonIdsForMemo.includes(personId)) {
+        linkedPersonIdsForMemo.push(personId);
+      }
+      if (!memoRef && d.reference_number) memoRef = d.reference_number;
+      if (!memoEntityId && entityId) {
+        memoEntityId = entityId;
+        memoEntityName = entityName;
+      }
+      if (!memoDate && evDate) memoDate = evDate;
+    }
+
+    // Auto-create or update linked memo/letter/form record when source is a document/memo/PDF/DOCX/image
+    const extLower = String(rawItem.file_extension || '').toLowerCase();
+    const origNameStr = String(rawItem.original_filename || '');
+    const draftObj = options?.draft || parseJsonSafe<Partial<ReviewDraft>>(String(rawItem.review_draft_json || '{}'), {});
+    const isDocLike =
+      ['.pdf', '.docx', '.doc', '.txt', '.jpg', '.jpeg', '.png'].includes(extLower) ||
+      targetCategory === 'التصاريح والمذكرات والخطابات' ||
+      targetCategory === 'اكتساب الجنسية' ||
+      targetCategory === 'طلبات الزواج' ||
+      /مذكر|مذكرة|خطاب|محضر|استمارة|طلب|تصريح|تزوير/.test(origNameStr);
+
+    if (isDocLike && linkedPersonIdsForMemo.length > 0) {
+      const existingMemo = db
+        .prepare('SELECT id, linked_person_ids_json FROM memos WHERE raw_item_id = ? AND deleted_at IS NULL LIMIT 1')
+        .get(rawId) as {id: string; linked_person_ids_json: string} | undefined;
+      const memoType = draftObj.form_type || targetCategory || 'مذكرة';
+      const direction = origNameStr.includes('صادر') ? 'صادر' : 'وارد';
+      if (existingMemo) {
+        const mergedIds = Array.from(
+          new Set([...parseJsonSafe<string[]>(existingMemo.linked_person_ids_json, []), ...linkedPersonIdsForMemo])
+        );
+        db.prepare(`
+          UPDATE memos SET linked_person_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?
+        `).run(JSON.stringify(mergedIds), ts, existingMemo.id);
+      } else {
+        const rawTextStr = String(rawItem.extracted_text || '');
+        db.prepare(`
+          INSERT INTO memos (
+            id, title, memo_type, reference_number, normalized_reference, memo_date, direction,
+            entity_id, entity_name, status, summary, arabic_text, english_text, notes,
+            raw_item_id, linked_person_ids_json, created_at, updated_at, device_name, version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'قيد المتابعة', ?, ?, ?, '', ?, ?, ?, ?, ?, 1)
+        `).run(
+          newId(),
+          origNameStr.replace(/\.[^.]+$/, '') || origNameStr,
+          memoType,
+          memoRef,
+          normalizeReference(memoRef),
+          memoDate || ts.slice(0, 10),
+          direction,
+          memoEntityId,
+          memoEntityName || String(rawItem.sender_entity_name || ''),
+          rawTextStr.slice(0, 280),
+          draftObj.arabic_text || '',
+          draftObj.english_text || '',
+          rawId,
+          JSON.stringify(linkedPersonIdsForMemo),
+          ts,
+          ts,
+          dev
+        );
+      }
+    }
+
+    const nextStatus: 'processed' | 'needs_review' = isPartial ? 'needs_review' : 'processed';
+    const catTag = targetCategory ? ` (${targetCategory})` : '';
+    const note = isPartial
+      ? `تم اعتماد ${includedRows.length} صف سليم تلقائياً${catTag} وبقي ${remainingRows.length} صف للمراجعة`
+      : isAuto
+      ? `تم الاعتماد التلقائي بالكامل${catTag}: ${createdPersons} شخص جديد، ${linkedExisting} ربط موجود، ${createdEvents} حدث`
+      : `تمت المعالجة والاعتماد${catTag}: ${createdPersons} شخص جديد، ${linkedExisting} ربط موجود، ${createdEvents} حدث`;
+
+    if (options?.draft) {
+      const updatedDraft: ReviewDraft = {
+        ...options.draft,
+        rows: isPartial ? remainingRows : options.draft.rows,
+        summary: computeDraftSummary(isPartial ? remainingRows : options.draft.rows),
+        auto_commit_mode: isPartial ? 'partial' : 'full',
+        auto_committed_count: includedRows.length,
+        remaining_for_review: remainingRows.length,
+      };
+      db.prepare(`
+        UPDATE raw_items
+        SET status = ?, review_draft_json = ?, processing_notes = ?, updated_at = ?, version = version + 1
+        WHERE id = ?
+      `).run(nextStatus, JSON.stringify(updatedDraft), note, ts, rawId);
+    } else {
+      db.prepare(`
+        UPDATE raw_items
+        SET status = ?, processing_notes = ?, updated_at = ?, version = version + 1
+        WHERE id = ?
+      `).run(nextStatus, note, ts, rawId);
+    }
+
+    db.exec('COMMIT');
+
+    writeAuditLog(
+      actorUserId,
+      actorUsername,
+      isAuto ? 'auto_commit' : 'review_commit',
+      'raw_items',
+      rawId,
+      `${isAuto ? 'اعتماد تلقائي' : 'اعتماد مراجعة'} للملف ${rawItem.original_filename}: ${createdPersons} شخص، ${createdEvents} حدث، ${linkedExisting} ربط${isPartial ? ` (متبقي للمراجعة: ${remainingRows.length})` : ''}`,
+      {createdPersons, createdEvents, createdEntities, linkedExisting, remainingForReview: remainingRows.length},
+      dev
+    );
+
+    return {
+      created_persons: createdPersons,
+      created_events: createdEvents,
+      created_entities: createdEntities,
+      linked_existing: linkedExisting,
+      status: nextStatus,
+    };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+function trySelectiveAutoCommit(
+  rawItemId: string,
+  draft: ReviewDraft,
+  duplicateOfId: string | null | undefined,
+  deviceName: string
+): ReviewDraft {
+  const autoEnabled = Boolean(getSystemSetting<boolean>('auto_commit_clean_files', true));
+  if (!autoEnabled || duplicateOfId || draft.needs_client_ocr || draft.rows.length === 0) {
+    return draft;
+  }
+
+  const cleanRows = draft.rows.filter((r) => isRowCleanForAutoCommit(r, draft));
+  if (cleanRows.length === 0) {
+    return {...draft, auto_commit_mode: 'none', auto_committed_count: 0, remaining_for_review: draft.rows.length};
+  }
+  const flaggedRows = draft.rows.filter((r) => !isRowCleanForAutoCommit(r, draft));
+  const targetCategory = draft.suggested_category?.category || '';
+
+  try {
+    commitReviewRows(rawItemId, cleanRows, targetCategory, null, 'الاعتماد التلقائي', deviceName, {
+      remainingRows: flaggedRows,
+      draft,
+      isAutoCommit: true,
+    });
+    return {
+      ...draft,
+      rows: flaggedRows.length > 0 ? flaggedRows : draft.rows,
+      summary: computeDraftSummary(flaggedRows.length > 0 ? flaggedRows : draft.rows),
+      auto_commit_mode: flaggedRows.length > 0 ? 'partial' : 'full',
+      auto_committed_count: cleanRows.length,
+      remaining_for_review: flaggedRows.length,
+    };
+  } catch {
+    return draft;
+  }
+}
+
+export async function processRawItem(rawItemId: string): Promise<{draft: ReviewDraft; extractedText: string; status: string}> {
   const db = getDb();
   const item = db.prepare('SELECT * FROM raw_items WHERE id = ?').get(rawItemId) as {
     id: string;
@@ -958,6 +1988,8 @@ export async function processRawItem(rawItemId: string): Promise<{draft: ReviewD
     mime_type: string;
     file_extension: string;
     sender_entity_name: string;
+    duplicate_of_id?: string | null;
+    device_name?: string;
   } | undefined;
 
   if (!item) throw new Error('الملف الخام غير موجود');
@@ -984,12 +2016,16 @@ export async function processRawItem(rawItemId: string): Promise<{draft: ReviewD
       const buf = fs.readFileSync(absPath);
       const wb =
         ext === '.csv'
-          ? XLSX.read(buf.toString('utf8').replace(/^\uFEFF/, ''), {type: 'string', cellDates: false})
+          ? XLSX.read(buf.toString('utf8').replace(/^\uFEFF/, ''), {type: 'string', raw: true})
           : XLSX.read(buf, {type: 'buffer', cellDates: false});
-      const firstSheet = wb.SheetNames[0];
-      const records = firstSheet ? (XLSX.utils.sheet_to_json(wb.Sheets[firstSheet], {defval: ''}) as Array<Record<string, unknown>>) : [];
-      extractedText = records.map((r) => Object.entries(r).map(([k, v]) => `${k}: ${v}`).join(' | ')).join('\n');
-      const candidates = parseTabularRecords(records);
+      const extracted = extractWorkbookRecords(wb, ext === '.csv');
+      extractedText = extracted.rawText;
+      const tabularCandidates = parseTabularRecords(extracted.records);
+      const freeformCandidates =
+        extracted.freeformLines.length > 0
+          ? parseFreeTextIntoCandidates(extracted.freeformLines.join('\n'))
+          : [];
+      const candidates = [...tabularCandidates, ...freeformCandidates];
       draft = buildReviewDraft(
         candidates,
         ext === '.csv' ? 'csv' : 'excel',
@@ -1042,23 +2078,33 @@ export async function processRawItem(rawItemId: string): Promise<{draft: ReviewD
         const candidates = parseFreeTextIntoCandidates(extractedText);
         draft = buildReviewDraft(candidates, 'pdf_text', item.sender_entity_name, mrz, highlights, 'none', false, rawItemId, extractedText);
       } else {
-        // Scanned PDF (image-only) -> run OCR via pdftoppm + Tesseract CLI when available
+        // Scanned PDF (image-only) -> split into PNG pages & run sequential Arabic-then-English CLI OCR when available
         const pdfOcr = await runScannedPdfOcrCli(absPath);
         if (pdfOcr && pdfOcr.text.trim()) {
           extractedText = pdfOcr.text;
           const existingEntities = db.prepare('SELECT name FROM entities').all() as Array<{name: string}>;
           const highlights = extractStructuredHighlights(extractedText, existingEntities);
-          const mrz = parseMrzFromText(extractedText);
-          const candidates = parseFreeTextIntoCandidates(extractedText);
+          const mrz = parseMrzFromText(pdfOcr.mrzText || pdfOcr.englishText || extractedText);
+          const candidates = parseFreeTextIntoCandidates(`${pdfOcr.arabicText}\n${pdfOcr.englishText}`);
           draft = buildReviewDraft(candidates, 'pdf_scanned', item.sender_entity_name, mrz, highlights, 'tesseract_cli', false, rawItemId, extractedText);
+          draft.ocr_mode = 'dual_sequential';
+          draft.arabic_text = pdfOcr.arabicText;
+          draft.english_text = pdfOcr.englishText;
+          draft.pages_info = pdfOcr.pagesInfo;
+          draft.pdf_pages_count = pdfOcr.pagesInfo.length;
           db.prepare('UPDATE raw_items SET ocr_words_json = ?, mrz_json = ? WHERE id = ?').run(
             JSON.stringify(pdfOcr.words),
             JSON.stringify(mrz || {}),
             rawItemId
           );
         } else {
+          // Pre-render PDF pages to PNGs via Ghostscript / pdftoppm so browser can OCR each page cleanly (Arabic then English)
+          const pageDir = path.join(WORKING_DIR, 'pdf_pages', rawItemId);
+          const renderedPages = await renderPdfPagesToImages(absPath, pageDir, 10, 180);
           extractedText = '';
-          draft = buildReviewDraft([], 'pdf_scanned', item.sender_entity_name, null, null, 'none', true, rawItemId, '');
+          draft = buildReviewDraft([], 'pdf_scanned', item.sender_entity_name, null, null, 'browser_tesseract', true, rawItemId, '');
+          draft.ocr_mode = 'dual_sequential';
+          draft.pdf_pages_count = renderedPages.length;
         }
       }
     } else if (mime.startsWith('image/') || ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff'].includes(ext)) {
@@ -1067,30 +2113,32 @@ export async function processRawItem(rawItemId: string): Promise<{draft: ReviewD
         extractedText = cliRes.text;
         const existingEntities = db.prepare('SELECT name FROM entities').all() as Array<{name: string}>;
         const highlights = extractStructuredHighlights(extractedText, existingEntities);
-        const mrz = parseMrzFromText(extractedText);
-        const candidates = parseFreeTextIntoCandidates(extractedText);
+        const mrz = parseMrzFromText(cliRes.mrzText || cliRes.englishText || extractedText);
+        const candidates = parseFreeTextIntoCandidates(`${cliRes.arabicText}\n${cliRes.englishText}`);
         draft = buildReviewDraft(candidates, 'image_ocr', item.sender_entity_name, mrz, highlights, 'tesseract_cli', false, rawItemId, extractedText);
+        draft.ocr_mode = 'dual_sequential';
+        draft.arabic_text = cliRes.arabicText;
+        draft.english_text = cliRes.englishText;
         db.prepare('UPDATE raw_items SET ocr_words_json = ?, mrz_json = ? WHERE id = ?').run(
           JSON.stringify(cliRes.words),
           JSON.stringify(mrz || {}),
           rawItemId
         );
       } else {
-        // Fallback to local in-browser Tesseract.js OCR with image preprocessing
+        // Fallback to local in-browser dual-pass Tesseract.js OCR with image preprocessing
         extractedText = '';
         draft = buildReviewDraft([], 'image_ocr', item.sender_entity_name, null, null, 'browser_tesseract', true, rawItemId, '');
+        draft.ocr_mode = 'dual_sequential';
       }
     } else {
       draft = buildReviewDraft([], 'text', item.sender_entity_name, null, null, 'none', false, rawItemId, extractedText);
     }
 
-    const nextStatus = 'needs_review';
     db.prepare(`
       UPDATE raw_items
-      SET status = ?, extracted_text = ?, review_draft_json = ?, mrz_json = ?, processing_notes = ?, updated_at = ?, version = version + 1
+      SET status = 'needs_review', extracted_text = ?, review_draft_json = ?, mrz_json = ?, processing_notes = ?, updated_at = ?, version = version + 1
       WHERE id = ?
     `).run(
-      nextStatus,
       extractedText,
       JSON.stringify(draft),
       JSON.stringify(draft.mrz || {}),
@@ -1099,7 +2147,9 @@ export async function processRawItem(rawItemId: string): Promise<{draft: ReviewD
       rawItemId
     );
 
-    return {draft, extractedText};
+    const finalDraft = trySelectiveAutoCommit(rawItemId, draft, item.duplicate_of_id, item.device_name || DEVICE_NAME);
+    const updatedRow = db.prepare('SELECT status FROM raw_items WHERE id = ?').get(rawItemId) as {status: string} | undefined;
+    return {draft: finalDraft, extractedText, status: updatedRow?.status || 'needs_review'};
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'خطأ أثناء المعالجة';
     db.prepare("UPDATE raw_items SET status = 'needs_review', processing_notes = ?, updated_at = ? WHERE id = ?").run(
@@ -1116,30 +2166,54 @@ export function applyClientOcrResult(
   text: string,
   words: Array<{text: string; bbox: {x0: number; y0: number; x1: number; y1: number}; conf: number}>,
   engine: 'browser_tesseract' | 'tesseract_cli' = 'browser_tesseract',
-  mrzOverrideText?: string
-): {draft: ReviewDraft; mrz: MrzParseResult | null; highlights: ExtractedEntities} {
+  mrzOverrideText?: string,
+  extra?: {
+    arabicText?: string;
+    englishText?: string;
+    pagesInfo?: PdfPageOcrSummary[];
+    ocrMode?: 'dual_sequential' | 'single';
+  }
+): {draft: ReviewDraft; mrz: MrzParseResult | null; highlights: ExtractedEntities; status: string} {
   const db = getDb();
-  const item = db.prepare('SELECT id, sender_entity_name FROM raw_items WHERE id = ?').get(rawItemId) as {
+  const item = db
+    .prepare('SELECT id, file_extension, sender_entity_name, duplicate_of_id, device_name FROM raw_items WHERE id = ?')
+    .get(rawItemId) as {
     id: string;
+    file_extension?: string;
     sender_entity_name: string;
+    duplicate_of_id?: string | null;
+    device_name?: string;
   } | undefined;
   if (!item) throw new Error('الملف الخام غير موجود');
 
+  const isPdf = (item.file_extension || '').toLowerCase() === '.pdf';
+  const arText = extra?.arabicText ? cleanArabicOcrLines(extra.arabicText) : '';
+  const enText = extra?.englishText ? cleanEnglishOcrLines(extra.englishText) : '';
+  const combinedForParse = [arText, enText, mrzOverrideText || '', text].filter(Boolean).join('\n');
+  const displayText = arText || enText ? mergeDualLanguageText(arText, enText, mrzOverrideText) : text;
+
   const existingEntities = db.prepare('SELECT name FROM entities').all() as Array<{name: string}>;
-  const mrz = parseMrzFromText(mrzOverrideText || text);
-  const highlights = extractStructuredHighlights(text, existingEntities);
-  const candidates = parseFreeTextIntoCandidates(mrzOverrideText ? `${text}\n${mrzOverrideText}` : text);
+  const mrz = parseMrzFromText(mrzOverrideText || enText || text);
+  const highlights = extractStructuredHighlights(combinedForParse, existingEntities);
+  const candidates = parseFreeTextIntoCandidates(combinedForParse);
   const draft = buildReviewDraft(
     candidates,
-    'image_ocr',
+    isPdf ? 'pdf_scanned' : 'image_ocr',
     item.sender_entity_name,
     mrz,
     highlights,
     engine,
     false,
     rawItemId,
-    mrzOverrideText ? `${text}\n${mrzOverrideText}` : text
+    displayText
   );
+  draft.ocr_mode = extra?.ocrMode || (arText || enText ? 'dual_sequential' : 'single');
+  if (arText) draft.arabic_text = arText;
+  if (enText) draft.english_text = enText;
+  if (extra?.pagesInfo?.length) {
+    draft.pages_info = extra.pagesInfo;
+    draft.pdf_pages_count = extra.pagesInfo.length;
+  }
 
   db.prepare(`
     UPDATE raw_items
@@ -1147,16 +2221,23 @@ export function applyClientOcrResult(
         processing_notes = ?, updated_at = ?, version = version + 1
     WHERE id = ?
   `).run(
-    text,
+    displayText,
     JSON.stringify(words || []),
     JSON.stringify(mrz || {}),
     JSON.stringify(draft),
-    mrz ? (mrz.all_checks_valid ? 'تم استخراج MRZ والتحقق بنجاح' : 'تم استخراج MRZ مع تنبيه تحقق') : `تمت القراءة الضوئية (${words?.length || 0} كلمة)`,
+    mrz
+      ? mrz.all_checks_valid
+        ? 'تم استخراج MRZ والتحقق بنجاح'
+        : 'تم استخراج MRZ مع تنبيه تحقق'
+      : `تمت القراءة الضوئية (${extra?.pagesInfo?.length ? `${extra.pagesInfo.length} صفحة` : `${words?.length || 0} كلمة`})`,
     nowIso(),
     rawItemId
   );
 
-  return {draft, mrz, highlights};
+  const finalDraft = trySelectiveAutoCommit(rawItemId, draft, item.duplicate_of_id, item.device_name || DEVICE_NAME);
+  const updatedRow = db.prepare('SELECT status FROM raw_items WHERE id = ?').get(rawItemId) as {status: string} | undefined;
+
+  return {draft: finalDraft, mrz, highlights, status: updatedRow?.status || 'needs_review'};
 }
 
 export function parseJsonRawItem<T>(val: string | null | undefined, fallback: T): T {

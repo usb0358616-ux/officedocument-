@@ -1,9 +1,10 @@
 import React, {useCallback, useEffect, useState} from 'react';
-import {Search, Plus, RefreshCw, FileText, User, X, Save} from 'lucide-react';
+import {Search, Plus, RefreshCw, FileText, User, X, Save, FileSignature} from 'lucide-react';
 import {apiRequest} from '../lib/api.ts';
 import {formatDualDate} from '../lib/dateHijri.ts';
 import {PaginationBar} from './PaginationBar.tsx';
-import type {AuthUser, Entity, Person, SectionDef} from '../types.ts';
+import {RecordDetailModal, type DetailModalTarget} from './RecordDetailModal.tsx';
+import type {AuthUser, Entity, MemoRecord, Person, SectionDef} from '../types.ts';
 
 interface SectionEventRow {
   id: string;
@@ -35,6 +36,19 @@ const PAGE_SIZE = 20;
 
 export function SectionView({section, user, onOpenPerson, onOpenRawReview, onDataChanged}: SectionViewProps) {
   const [items, setItems] = useState<SectionEventRow[]>([]);
+  const [memos, setMemos] = useState<MemoRecord[]>([]);
+  const [detailTarget, setDetailTarget] = useState<DetailModalTarget | null>(null);
+  const [showAddMemo, setShowAddMemo] = useState(false);
+  const [memoForm, setMemoForm] = useState({
+    title: '',
+    memo_type: 'مذكرة',
+    reference_number: '',
+    memo_date: new Date().toISOString().slice(0, 10),
+    direction: 'وارد',
+    entity_name: '',
+    status: 'قيد المتابعة',
+    summary: '',
+  });
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
@@ -64,10 +78,11 @@ export function SectionView({section, user, onOpenPerson, onOpenRawReview, onDat
       const params = new URLSearchParams();
       if (query.trim()) params.set('q', query.trim());
       if (statusFilter) params.set('status', statusFilter);
-      const res = await apiRequest<{items: SectionEventRow[]}>(
+      const res = await apiRequest<{items: SectionEventRow[]; memos?: MemoRecord[]}>(
         `/api/sections/${section.id}${params.toString() ? `?${params.toString()}` : ''}`
       );
-      setItems(res.items);
+      setItems(res.items || []);
+      setMemos(res.memos || []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر تحميل بيانات القسم');
     } finally {
@@ -157,6 +172,16 @@ export function SectionView({section, user, onOpenPerson, onOpenRawReview, onDat
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             <span>تحديث</span>
           </button>
+          {canAdd && section.id === 'sec_permits_memos' && (
+            <button
+              type="button"
+              onClick={() => setShowAddMemo(true)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#16243E] bg-white px-3 py-2 text-xs font-semibold text-[#16243E] hover:bg-[#EFEAE0] cursor-pointer"
+            >
+              <FileSignature className="w-4 h-4" />
+              <span>إضافة مذكرة / خطاب</span>
+            </button>
+          )}
           {canAdd && (
             <button
               type="button"
@@ -240,11 +265,30 @@ export function SectionView({section, user, onOpenPerson, onOpenRawReview, onDat
                 </tr>
               ) : (
                 paged.map((row) => (
-                  <tr key={row.id} className="hover:bg-[#FAF8F4]">
+                  <tr
+                    key={row.id}
+                    onClick={() =>
+                      setDetailTarget({
+                        kind: 'event',
+                        id: row.id,
+                        record: {
+                          ...row,
+                          full_name_ar: row.person_name_ar,
+                          full_name_en: row.person_name_en,
+                          entity_name: row.entity_name || undefined,
+                          raw_source_ids_json: JSON.stringify(row.raw_source_ids || []),
+                        },
+                      })
+                    }
+                    className="hover:bg-[#FAF8F4] cursor-pointer"
+                  >
                     <td className="px-4 py-3">
                       <button
                         type="button"
-                        onClick={() => onOpenPerson(row.person_id)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenPerson(row.person_id);
+                        }}
                         className="inline-flex items-center gap-1.5 font-semibold text-[#16243E] hover:underline cursor-pointer"
                       >
                         <User className="w-3.5 h-3.5 text-[#525B6B]" />
@@ -302,6 +346,63 @@ export function SectionView({section, user, onOpenPerson, onOpenRawReview, onDat
           onPageChange={setPage}
         />
       </div>
+
+      {/* Linked Memos & Letters (in permits/memos or naturalization) */}
+      {(section.id === 'sec_permits_memos' || memos.length > 0) && (
+        <div className="rounded-lg border border-[#E3DDD1] bg-white overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-[#E3DDD1] flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <FileSignature className="w-4 h-4 text-[#16243E]" />
+              <h2 className="text-sm font-bold text-[#16243E]">
+                المذكرات والخطابات والطلبات ({memos.length})
+              </h2>
+            </div>
+            <span className="text-[11px] text-[#6F7785]">اضغط على أي مذكرة للتعديل أو الطباعة أو الحذف أو ربط الأشخاص</span>
+          </div>
+          {memos.length === 0 ? (
+            <div className="px-5 py-8 text-center text-xs text-[#6F7785]">
+              لا توجد مذكرات أو خطابات محفوظة بعد. تُنشأ المذكرات تلقائياً عند اعتماد ملفات PDF/Word المرفوعة أو يدوياً من زر «إضافة مذكرة / خطاب».
+            </div>
+          ) : (
+            <div className="divide-y divide-[#E3DDD1]">
+              {memos.map((m) => (
+                <div
+                  key={m.id}
+                  onClick={() => setDetailTarget({kind: 'memo', id: m.id, record: m})}
+                  className="px-5 py-3.5 hover:bg-[#FAF8F4] cursor-pointer flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-[#16243E]">{m.title}</div>
+                    <div className="text-xs text-[#6F7785] mt-0.5">
+                      {m.memo_type} · {m.direction} {m.reference_number ? `· رقم ${m.reference_number}` : ''} {m.entity_name ? `· ${m.entity_name}` : ''} {m.memo_date ? `· ${m.memo_date}` : ''}
+                    </div>
+                    {m.linked_persons && m.linked_persons.length > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {m.linked_persons.map((lp) => (
+                          <button
+                            key={lp.id}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenPerson(lp.id);
+                            }}
+                            className="text-[11px] bg-[#EFEAE0] text-[#16243E] px-2 py-0.5 rounded hover:underline cursor-pointer"
+                          >
+                            {lp.full_name_ar || lp.full_name_en}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <span className="text-xs px-2 py-0.5 rounded border border-[#E3DDD1] bg-[#F7F4EE] text-[#16243E]">
+                    {m.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Add Record Modal */}
       {showAdd && (
@@ -418,6 +519,166 @@ export function SectionView({section, user, onOpenPerson, onOpenRawReview, onDat
           </form>
         </div>
       )}
+
+      {/* Add Memo Modal */}
+      {showAddMemo && (
+        <div className="fixed inset-0 z-50 bg-[#16243E]/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!memoForm.title.trim()) return;
+              setSaving(true);
+              setError('');
+              try {
+                await apiRequest('/api/memos', {method: 'POST', body: JSON.stringify(memoForm)});
+                setShowAddMemo(false);
+                setMemoForm({
+                  title: '',
+                  memo_type: 'مذكرة',
+                  reference_number: '',
+                  memo_date: new Date().toISOString().slice(0, 10),
+                  direction: 'وارد',
+                  entity_name: '',
+                  status: 'قيد المتابعة',
+                  summary: '',
+                });
+                setNotice('تمت إضافة المذكرة/الخطاب بنجاح.');
+                await loadSection();
+                onDataChanged();
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'تعذر حفظ المذكرة');
+              } finally {
+                setSaving(false);
+              }
+            }}
+            className="w-full max-w-lg rounded-lg border border-[#E3DDD1] bg-white p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-[#E3DDD1]">
+              <h3 className="text-sm font-bold text-[#16243E]">إضافة مذكرة / خطاب / طلب جديد</h3>
+              <button type="button" onClick={() => setShowAddMemo(false)} className="text-[#525B6B] cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="sm:col-span-2">
+                <label className="block font-medium text-[#16243E] mb-1">العنوان / الموضوع *</label>
+                <input
+                  required
+                  value={memoForm.title}
+                  onChange={(e) => setMemoForm({...memoForm, title: e.target.value})}
+                  className="w-full rounded-md border border-[#C9C0AF] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[#16243E] mb-1">النوع</label>
+                <select
+                  value={memoForm.memo_type}
+                  onChange={(e) => setMemoForm({...memoForm, memo_type: e.target.value})}
+                  className="w-full rounded-md border border-[#C9C0AF] px-3 py-2 bg-white"
+                >
+                  <option value="مذكرة">مذكرة</option>
+                  <option value="خطاب رسمي">خطاب رسمي</option>
+                  <option value="طلب تصريح">طلب تصريح</option>
+                  <option value="طلب إقامة">طلب إقامة</option>
+                  <option value="طلب زواج">طلب زواج</option>
+                  <option value="طلب اكتساب جنسية">طلب اكتساب جنسية</option>
+                  <option value="طلب تأشيرة">طلب تأشيرة</option>
+                  <option value="محضر ضبط">محضر ضبط</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[#16243E] mb-1">الاتجاه</label>
+                <select
+                  value={memoForm.direction}
+                  onChange={(e) => setMemoForm({...memoForm, direction: e.target.value})}
+                  className="w-full rounded-md border border-[#C9C0AF] px-3 py-2 bg-white"
+                >
+                  <option value="وارد">وارد</option>
+                  <option value="صادر">صادر</option>
+                  <option value="داخلي">داخلي</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[#16243E] mb-1">رقم المرجع / الصادر</label>
+                <input
+                  value={memoForm.reference_number}
+                  onChange={(e) => setMemoForm({...memoForm, reference_number: e.target.value})}
+                  className="w-full rounded-md border border-[#C9C0AF] px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[#16243E] mb-1">التاريخ</label>
+                <input
+                  type="date"
+                  value={memoForm.memo_date}
+                  onChange={(e) => setMemoForm({...memoForm, memo_date: e.target.value})}
+                  className="w-full rounded-md border border-[#C9C0AF] px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[#16243E] mb-1">الجهة</label>
+                <input
+                  value={memoForm.entity_name}
+                  onChange={(e) => setMemoForm({...memoForm, entity_name: e.target.value})}
+                  className="w-full rounded-md border border-[#C9C0AF] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[#16243E] mb-1">الحالة</label>
+                <select
+                  value={memoForm.status}
+                  onChange={(e) => setMemoForm({...memoForm, status: e.target.value})}
+                  className="w-full rounded-md border border-[#C9C0AF] px-3 py-2 bg-white"
+                >
+                  <option value="قيد المتابعة">قيد المتابعة</option>
+                  <option value="تم الرد">تم الرد</option>
+                  <option value="معتمد">معتمد</option>
+                  <option value="مكتمل">مكتمل</option>
+                  <option value="معلق">معلق</option>
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-medium text-[#16243E] mb-1">الملخص</label>
+                <textarea
+                  rows={3}
+                  value={memoForm.summary}
+                  onChange={(e) => setMemoForm({...memoForm, summary: e.target.value})}
+                  className="w-full rounded-md border border-[#C9C0AF] px-3 py-2"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#E3DDD1]">
+              <button
+                type="button"
+                onClick={() => setShowAddMemo(false)}
+                className="rounded-md border border-[#C9C0AF] px-3 py-1.5 text-xs text-[#525B6B] cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#16243E] px-4 py-1.5 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{saving ? 'جارٍ الحفظ...' : 'حفظ المذكرة'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <RecordDetailModal
+        target={detailTarget}
+        user={user}
+        onClose={() => setDetailTarget(null)}
+        onChanged={() => {
+          void loadSection();
+          onDataChanged();
+        }}
+        onOpenPerson={onOpenPerson}
+        onOpenRawReview={onOpenRawReview}
+      />
     </div>
   );
 }
